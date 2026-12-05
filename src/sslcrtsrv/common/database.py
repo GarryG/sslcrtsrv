@@ -123,7 +123,7 @@ def configure_database(config: dict = None) -> None:
 
     backend_config = db_config.get(backend) or {}
     drivername = 'mysql+pymysql' if backend == 'mysql' else 'postgresql+psycopg2'
-    # internal/security/SECURITY_FINDINGS.md finding #21: opt-in alternative to keeping the DB
+    # docs/internal/security/SECURITY_FINDINGS.md finding #21: opt-in alternative to keeping the DB
     # password in server_config.json at all - checked first, falling back
     # to the config value so nobody who isn't using this has to change
     # anything.
@@ -617,7 +617,6 @@ def init_database(db_file_path=None):
     Base.metadata.create_all(engine)
     if _network_db_url is None and os.path.exists(db_file_path):
         os.chmod(db_file_path, SHARED_FILE_MODE)
-    print("Database initialized successfully")
 
 def get_db_session(db_file_path=None):
     """Get a database session"""
@@ -677,7 +676,7 @@ def consume_nonce(nonce, max_age_seconds):
     timestamp window checked separately and can never be replayed successfully
     again anyway.
 
-    internal/security/SECURITY_FINDINGS.md finding #19: this used to check-then-insert as two
+    docs/internal/security/SECURITY_FINDINGS.md finding #19: this used to check-then-insert as two
     separate queries, a TOCTOU race under concurrent requests carrying the
     same nonce (unlike consume_acme_nonce()'s already-atomic delete-based
     consumption). Fixed the same way create_certificate_if_missing() above
@@ -1912,7 +1911,7 @@ def any_client_has_ip_pin() -> bool:
     always checked against the direct TCP peer (the reverse proxy itself,
     if any) rather than the real client, making it either silently
     ineffective (proxied deployments) or a startup-worthy misconfiguration
-    to flag (internal/security/SECURITY_FINDINGS.md finding #18)."""
+    to flag (docs/internal/security/SECURITY_FINDINGS.md finding #18)."""
     session = get_db_session()
     try:
         return session.query(Client).filter(

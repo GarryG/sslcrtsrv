@@ -26,7 +26,7 @@ from .message_utils import (
     create_register_message, create_listcerts_message,
     create_request_message, create_response_message, is_valid_message
 )
-from .system_utils import write_secure_json
+from .system_utils import write_secure_json, write_secure_text
 from .fqdns_utils import normalize_fqdns
 
 
@@ -658,8 +658,7 @@ class Client:
                         # Save key if path provided
                         if key_path and cert_data.get("key"):
                             try:
-                                with open(key_path, 'w') as f:
-                                    f.write(cert_data["key"])
+                                write_secure_text(key_path, cert_data["key"])
                             except Exception as e:
                                 print(f"Error saving key to {key_path}: {e}")
                                 return None

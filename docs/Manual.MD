@@ -1,7 +1,7 @@
 
 # SSLCrtSrv Manual
 
-*Version: 0.9.9 / Last Update: 2026-10-25* 
+*Version: 1.0.0 / Last Update: 2026-12-05* 
 
 SSLCrtSrv is a self-hosted client/server system for centrally requesting, issuing, and securely distributing TLS certificates - via ACME DNS-01 automation or manual upload - to any number of registered client hosts. One administrator, and one server, replace per-host manual certificate handling across an entire fleet.
 
@@ -19,7 +19,7 @@ SSLCrtSrv is a self-hosted client/server system for centrally requesting, issuin
   - [2.2. Python Version and Runtime Dependencies](#22-python-version-and-runtime-dependencies)
   - [2.3. External Tools](#23-external-tools)
     - [2.3.1. acme.sh](#231-acmesh)
-    - [2.3.2. dig / dnsutils](#232-dig-dnsutils)
+    - [2.3.2. dig / dnsutils](#232-dig--dnsutils)
     - [2.3.3. DNS Backend (e.g. PowerDNS)](#233-dns-backend-eg-powerdns)
   - [2.4. Server Host Requirements](#24-server-host-requirements)
   - [2.5. Client Host Requirements](#25-client-host-requirements)
@@ -90,7 +90,7 @@ SSLCrtSrv is a self-hosted client/server system for centrally requesting, issuin
   - [9.12. Device-Specific ACME Client Configuration Examples](#912-device-specific-acme-client-configuration-examples)
     - [9.12.1. acme.sh](#9121-acmesh)
     - [9.12.2. FortiGate (FortiOS up to 7.4)](#9122-fortigate-fortios-up-to-74)
-  - [9.13. Netblock Access Control](#913-netblock-access-control)
+  - [9.13. Netblock and GeoIP Access Control](#913-netblock-and-geoip-access-control)
   - [9.14. systemd Hardening](#914-systemd-hardening)
 
 - [10. Notifications](#10-notifications)
@@ -117,7 +117,7 @@ SSLCrtSrv is a self-hosted client/server system for centrally requesting, issuin
   - [A. Command-Line Quick Reference](#a-command-line-quick-reference)
   - [B. Exit Codes](#b-exit-codes)
   - [C. Status Codes and Constants Glossary](#c-status-codes-and-constants-glossary) (moved to `TECHNICAL_REFERENCE.md` Section 4)
-  - [D. Changelog / Version History](#d-changelog-version-history)
+  - [D. Changelog / Version History](#d-changelog--version-history)
 
 ---
 
@@ -405,6 +405,8 @@ scs-client retrieve www.example.com,mail.example.com --key /etc/ssl/private/www.
 
 Before writing anything, the client validates the retrieved bundle - the key and certificate parse correctly, the certificate matches the key, and any intermediate correctly chains to the certificate. If a check fails, no file is written and whatever was already at the destination is left untouched.
 
+The private key file (`--key`, or the key file `--all` produces) is always written owner-only (`0600`), whatever the process umask - an existing file at that path is tightened to `0600` too. The certificate, intermediate, and combined files contain no private key and keep the umask's default mode. If a service that reads the key runs as a different, non-root user, adjust the key file's owner or group in the `--exec` command.
+
 ### 4.4. systemd Service Management
 
 ```
@@ -440,7 +442,7 @@ ReadWritePaths=/opt/sslcrtsrv /etc/sslcrtsrv /your/custom/path
 
 ### 4.6. ACME Server Setup and Reverse Proxy
 
-`scs-acme-server` (`TECHNICAL_REFERENCE.md`'s Section 2.7 / Section 6.9) is installed by the `sslcrtsrv-server` package (Section 4.1.1) but not enabled by default - it needs the `acme` extra's one additional dependency, `python3-josepy` (a `Suggests:`, not a hard `Depends:`, on the Debian package - Section 2.2/8.4 of `ACME_SERVER_DESIGN.md`), and two config fields before it will start at all.
+`scs-acme-server` (`TECHNICAL_REFERENCE.md`'s Section 2.7 / Section 6.9) is installed by the `sslcrtsrv-server` package (Section 4.1.1) but not enabled by default - it needs the `acme` extra's one additional dependency, `python3-josepy` (a `Suggests:`, not a hard `Depends:`, on the Debian package - Section 8.4 of `ACME_SERVER_DESIGN.md`), and two config fields before it will start at all.
 
 1. **Install `python3-josepy`** (Debian: `apt install python3-josepy`; tarball/pip install: `pip install sslcrtsrv[acme]`, or just `pip install josepy` into the same virtual environment).
 
@@ -733,6 +735,8 @@ No subcommands - behavior is selected entirely by flags. Typically run unattende
 | `--check-dns-only` | Pure diagnostic: check DNS delegation and report, never call `acme.sh` or touch the database (`TECHNICAL_REFERENCE.md`'s Section 2.5.2). |
 | `--force-dns-refresh` | Force a real re-issuance to push a freshly rotated DNS-provider token into `acme.sh`'s saved state immediately (`TECHNICAL_REFERENCE.md`'s Section 2.4.5). Consumes a real issuance per domain touched - not for routine use. |
 | `--notify` | If this run finishes with one or more failures, also send an admin notification via `server_config.json`'s `notifiers`/`notification_routing` (`error` event, Section 10.3) - a single message summarizing every error logged during the run. Off by default; not passed by `admintui`'s own DNS-check/issue-now actions, which already show errors live in their progress modal. Meant for unattended runs (cron) where nobody's watching stdout/`crtrequest.log`. |
+| `--verbose` / `-v` | Show full step-by-step progress on the console, not just errors. By default the console only prints error lines - `crtrequest.log` (and syslog, if configured) always get full detail regardless of this flag. `admintui`'s own live progress modals always pass this internally, so they're unaffected either way. |
+| `--summary` | Print one line at the end of a normal issue/renew run - total certificates considered, how many were renewed/issued, how many weren't due for renewal yet, and how many errored. Always printed, regardless of `--verbose`. Has no effect combined with `--check-dns-only` or `--force-dns-refresh`. |
 
 ### 6.6. admintui (scs-admintui)
 
@@ -779,7 +783,7 @@ No `init`/`test-notifier` subcommands of its own - account/order administration 
 
 ## 7. admintui Dashboard Guide
 
-`scs-admintui` has no login or access-control layer of its own, and no network listener - it's a local-terminal application whose security is entirely delegated to OS-level access control (whoever can obtain a shell as the right Unix user, typically via local console or SSH, has full access to every action it exposes: revoke, delete, confirm, etc.). This is a deliberate design choice for its intended local/SSH-only use, not an oversight (`internal/security/SECURITY_FINDINGS.md` finding #25) - restrict who can log into this host as that user accordingly.
+`scs-admintui` has no login or access-control layer of its own, and no network listener - it's a local-terminal application whose security is entirely delegated to OS-level access control (whoever can obtain a shell as the right Unix user, typically via local console or SSH, has full access to every action it exposes: revoke, delete, confirm, etc.). This is a deliberate design choice for its intended local/SSH-only use, not an oversight (`docs/internal/security/SECURITY_FINDINGS.md` finding #25) - restrict who can log into this host as that user accordingly.
 
 ### 7.1. Navigation, Layout, and Keybindings
 
@@ -967,7 +971,7 @@ The Onboarding tab combines steps 1-2 into one dialog when a client has both an 
 
 DNS delegation is checked before every certificate by default (`TECHNICAL_REFERENCE.md`'s Section 2.5.2) - no flag needed for an unattended job to get that safety net; it costs a couple of DNS lookups per certificate and turns a DNS misconfiguration into a clearly logged skip instead of a confusing `acme.sh` failure. Add `--no-check-dns` only if that's genuinely not wanted (e.g. `dig` isn't installed). To renew (or issue) just one certificate immediately instead of waiting for the schedule, use `--cert-name`, or `admintui`'s "Issue now" (Certificates/Requests tabs).
 
-No output redirect is needed in the crontab line itself - `crtrequest.py` already writes its own rotating log file (`log_dir`/`crtrequest.log`, Section 10.6) regardless of how or from where it's invoked; add one only if you specifically want cron's own separate copy too. `--notify` (Section 6.5/10.3) is what makes a cron job like this one actually worth having admin notifications configured for - without it, a failed unattended renewal is only visible by reading that log file.
+No output redirect is needed in the crontab line itself - `crtrequest.py` already writes its own rotating log file (`log_dir`/`crtrequest.log`, Section 10.6) regardless of how or from where it's invoked; add one only if you specifically want cron's own separate copy too. `--notify` (Section 6.5/10.3) is what makes a cron job like this one actually worth having admin notifications configured for - without it, a failed unattended renewal is only visible by reading that log file. Console output is error-only by default (`crtrequest.log` still gets full step-by-step detail regardless) - add `--verbose` to a manual, interactive run if you want to watch its progress live.
 
 ### 9.4. Diagnosing and Resolving DNS/Issuance Failures
 
@@ -1304,7 +1308,7 @@ Steps 1 and 2 are a genuine *match* against a listed IP/CIDR - a more precise, d
 
 **`access_control_default`/`acme_access_control_default`** only applies when nothing above had any opinion at all (no lists configured, or `allowed_networks` genuinely empty and nothing else matched): `"allow"` (the default - no restriction configured at all means no restriction, this feature's original behavior) or `"deny"` (access requires an explicit allow from the netblock ACL, the GeoIP ACL, or both). An unrecognized value is treated as `"allow"` with a logged warning, rather than an unrecognized typo silently locking out every client.
 
-**Deny log detail**, mentioned above, reflects whichever step actually decided: `denied_networks`/`allowed_networks` with the matched (or non-matching) subnet for steps 1/2, `denied_countries`/`allowed_countries` with the resolved country for steps 3/4, or `access_control_default=deny` for step 5.
+**Deny log detail.** Every refused connection or request is logged with the reason - `Refusing connection from <address>: <reason>` by `scs-server`, `Refusing <METHOD> <path> from <address>: <reason>` by `scs-acme-server` - where the reason names whichever step above actually decided: the netblock list with the matched subnet (e.g. `denied_networks (203.0.113.0/24)`, or just `allowed_networks` when a non-empty allow-list didn't cover the address and GeoIP had no opinion either), the country list with the resolved country (e.g. `denied_countries (country=RU)`) for steps 3/4, or `access_control_default=deny` for step 5. `scs-acme-server`'s own lists appear under their `acme_`-prefixed names (e.g. `acme_denied_networks (...)`).
 
 **If the GeoIP database fails to load** (missing path, unreadable file, wrong format for the configured `geoip_backend`, or an unrecognized `geoip_backend` value), country-based checks are disabled - the netblock ACL (if configured) is unaffected, and neither server refuses to start or stop serving over a GeoIP problem. This is never silent: a load failure always triggers an admin notification (Section 10) through whatever notifiers are configured, in addition to a server log entry, specifically so a corrupted or not-yet-provisioned database doesn't quietly leave `denied_countries`/`acme_denied_countries` unenforced without anyone noticing. An admin relying solely on GeoIP lists with no netblock lists configured should understand that this failure mode means "no country restriction" until the database is fixed, not "server unreachable."
 
@@ -1316,7 +1320,7 @@ The database file is watched for replacement the same way `server_config.json` i
 - `scs-server`: checked immediately after `accept()`, before the connection is handed off for any protocol handling - a denied source has its socket closed immediately, with nothing sent back at all (indistinguishable from nothing listening on that port).
 - `scs-acme-server`: checked before route matching, before the request body is even read, and before a database session is opened - covering every endpoint, including the unauthenticated `directory`/`new-nonce`/`intermediate` ones. A denied source gets a bare `403 Forbidden` with no body (not an ACME "problem document"), so it can't be used to fingerprint this as specifically an ACME server versus a port with nothing behind it.
 
-**Native vs. forwarded address for `scs-acme-server`:** since `scs-acme-server` normally sits behind a mandatory reverse proxy (Section 4.6), the address actually seen at the TCP layer is usually the proxy's own, not the real ACME client's. By default, `acme_allowed_networks`/`acme_denied_networks` check that direct (native) peer address - the right choice if the goal is restricting *which hosts may reach the ACME port at all* (e.g. only the reverse proxy itself, or an internal management network that also has a path to it). Set `acme_access_control_use_forwarded_ip` to `true` to instead check the real client's address, reusing the same trusted-proxy/`X-Forwarded-For` resolution IP-pinning already relies on (Section 9.10) - this only produces a different result than the native address once `acme_trusted_proxy_ip` (Section 5.1) is also configured to the proxy's actual address; with it unset, `X-Forwarded-For` is never trusted regardless of this setting, exactly like IP-pinning's own behavior. `acme_allowed_countries`/`acme_denied_countries` resolve the country of this exact same address - there is no separate GeoIP-specific forwarding setting - so enabling `acme_access_control_use_forwarded_ip` makes the GeoIP check inherit the identical `X-Forwarded-For` spoofing exposure already documented for the netblock ACL (`internal/security/SECURITY_FINDINGS.md` finding #18): a reverse proxy that doesn't strip/validate an inbound `X-Forwarded-For` header lets a client lie about both its network address and its country.
+**Native vs. forwarded address for `scs-acme-server`:** since `scs-acme-server` normally sits behind a mandatory reverse proxy (Section 4.6), the address actually seen at the TCP layer is usually the proxy's own, not the real ACME client's. By default, `acme_allowed_networks`/`acme_denied_networks` check that direct (native) peer address - the right choice if the goal is restricting *which hosts may reach the ACME port at all* (e.g. only the reverse proxy itself, or an internal management network that also has a path to it). Set `acme_access_control_use_forwarded_ip` to `true` to instead check the real client's address, reusing the same trusted-proxy/`X-Forwarded-For` resolution IP-pinning already relies on (Section 9.10) - this only produces a different result than the native address once `acme_trusted_proxy_ip` (Section 5.1) is also configured to the proxy's actual address; with it unset, `X-Forwarded-For` is never trusted regardless of this setting, exactly like IP-pinning's own behavior. `acme_allowed_countries`/`acme_denied_countries` resolve the country of this exact same address - there is no separate GeoIP-specific forwarding setting - so enabling `acme_access_control_use_forwarded_ip` makes the GeoIP check inherit the identical `X-Forwarded-For` spoofing exposure already documented for the netblock ACL (`docs/internal/security/SECURITY_FINDINGS.md` finding #18): a reverse proxy that doesn't strip/validate an inbound `X-Forwarded-For` header lets a client lie about both its network address and its country.
 
 **Example:** restrict the traditional protocol to clients in Germany/Austria/Switzerland by country, with one explicit exception for a known-good address outside that region (e.g. an admin's travel laptop) that's allowed regardless of where it geolocates; and separately, restrict ACME to only the reverse proxy's own address (defense in depth - the proxy is expected to be the only thing that ever talks to `scs-acme-server` directly), independent of country entirely. Note that `allowed_networks`/`acme_allowed_networks` and `allowed_countries`/`acme_allowed_countries` aren't simply combined here - see the priority rule above for why `acme_allowed_countries` would have no effect if it were also set alongside `acme_allowed_networks`:
 ```json
@@ -1678,7 +1682,7 @@ Exact text, from the actual source - useful for grepping logs.
 Follow Section 9.4's order: DNS delegation first (`--check-dns-only`), then `acme.sh` itself (`--debug-acme`), then the DNS provider credentials in `crtrequest_config.json`. A few additional things worth checking specifically:
 
 - **A certificate that "was working, now suddenly fails"** on every renewal attempt, with DNS checking out fine, usually means the PowerDNS API token rotated or expired (Section 9.6) - a DNS delegation check can't detect this, since the CNAME itself is still perfectly correct; only the API behind it has stopped accepting the configured credentials.
-- **A wildcard certificate specifically failing** while its paired base domain succeeds (or vice versa) - re-check the *exact* CNAME name for each (`TECHNICAL_REFERENCE.md`'s Section 2.5.1): the wildcard one is `*._acme-challenge.<domain>`, not the stripped-`*.` name a plain, non-delegated DNS-01 setup would expect.
+- **A wildcard certificate specifically failing**, including a wildcard-only request with no separate base-domain SAN - re-check the *exact* CNAME name(s) (`TECHNICAL_REFERENCE.md`'s Section 2.5.1): a wildcard needs **both** `*._acme-challenge.<domain>` (not the stripped-`*.` name a plain, non-delegated DNS-01 setup would expect) **and** `_acme-challenge.<domain>` - Let's Encrypt requires proof of control over the base domain too, even when it isn't itself on the certificate. `--check-dns-only` checks both and reports either one missing.
 - **`acme.sh`'s own state getting confused after switching staging/production** - `TECHNICAL_REFERENCE.md`'s Section 2.4.5's `force_reissue` logic exists specifically to handle this; if a production request still isn't overwriting an old staging certificate as expected, confirm the certificate's `is_staging` flag actually reflects reality (`crtmanager.py list` shows it) rather than assuming the request's own `--staging` flag alone determines it.
 
 ### 11.3. Diagnosing Connectivity Issues

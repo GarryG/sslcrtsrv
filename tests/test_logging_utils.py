@@ -82,6 +82,20 @@ class TestBasicSetup(LoggingUtilsTestCase):
         self.assertEqual(len(logger2.handlers), handler_count,
                           "a second call must be a no-op, not add more handlers")
 
+    def test_console_level_defaults_to_info(self):
+        logger = setup_tool_logging({"log_dir": self.log_dir}, "testtool")
+        stream_handler = next(h for h in logger.handlers if type(h) is logging.StreamHandler)
+        self.assertEqual(stream_handler.level, logging.INFO)
+
+    def test_console_level_only_filters_the_console_handler(self):
+        logger = setup_tool_logging({"log_dir": self.log_dir}, "testtool", console_level=logging.ERROR)
+        stream_handler = next(h for h in logger.handlers if type(h) is logging.StreamHandler)
+        file_handler = next(h for h in logger.handlers
+                             if isinstance(h, logging.handlers.RotatingFileHandler))
+        self.assertEqual(stream_handler.level, logging.ERROR)
+        self.assertEqual(file_handler.level, logging.NOTSET)  # inherits the logger's own INFO level
+        self.assertEqual(logger.level, logging.INFO)
+
     def test_unreachable_syslog_falls_back_without_raising(self):
         # A syslog_host that can't resolve - the probe must fail closed
         # (console/file still work) rather than raise or hang.

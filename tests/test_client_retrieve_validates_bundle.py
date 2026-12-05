@@ -18,7 +18,7 @@ from unittest import mock
 from sslcrtsrv.common import client_utils
 
 
-class TestRetrieveCertificateValidatesBeforeWriting(unittest.TestCase):
+class _RetrieveTestBase(unittest.TestCase):
     def setUp(self):
         self.tmp_dir = tempfile.mkdtemp(prefix="client-retrieve-validate-test-")
         self.client = client_utils.Client("test-client")
@@ -41,6 +41,8 @@ class TestRetrieveCertificateValidatesBeforeWriting(unittest.TestCase):
             "data": {"key": "fake-key-pem", "cert": "fake-cert-pem", "intermediate": "fake-intermediate-pem"},
         }
 
+
+class TestRetrieveCertificateValidatesBeforeWriting(_RetrieveTestBase):
     @mock.patch("sslcrtsrv.common.client_utils.send_secure_message", return_value=True)
     def test_invalid_bundle_is_not_written_to_disk(self, _mock_send):
         with mock.patch("sslcrtsrv.common.client_utils.receive_secure_message", return_value=self._fake_response()), \
@@ -70,6 +72,42 @@ class TestRetrieveCertificateValidatesBeforeWriting(unittest.TestCase):
             self.assertEqual(f.read(), "fake-cert-pem")
         with open(self.intermediate_path) as f:
             self.assertEqual(f.read(), "fake-intermediate-pem")
+
+
+class TestRetrievedKeyFilePermissions(_RetrieveTestBase):
+    """The private key file must be owner-only (0600) regardless of the umask -
+    the certificate and intermediate are public and keep the umask default."""
+
+    def _retrieve(self):
+        old_umask = os.umask(0o022)
+        try:
+            with mock.patch("sslcrtsrv.common.client_utils.send_secure_message", return_value=True), \
+                 mock.patch("sslcrtsrv.common.client_utils.receive_secure_message",
+                            return_value=self._fake_response()), \
+                 mock.patch("sslcrtsrv.common.client_utils.validate_certificate_bundle",
+                            return_value=(True, None)):
+                return self.client.retrieve_certificate(
+                    "host.example.com", key_path=self.key_path, cert_path=self.cert_path,
+                    intermediate_path=self.intermediate_path)
+        finally:
+            os.umask(old_umask)
+
+    def _mode(self, path):
+        return os.stat(path).st_mode & 0o777
+
+    def test_new_key_file_is_owner_only(self):
+        self.assertIsNotNone(self._retrieve())
+        self.assertEqual(self._mode(self.key_path), 0o600)
+        self.assertEqual(self._mode(self.cert_path), 0o644)
+
+    def test_existing_world_readable_key_file_is_tightened(self):
+        with open(self.key_path, "w") as f:
+            f.write("old key")
+        os.chmod(self.key_path, 0o644)
+        self.assertIsNotNone(self._retrieve())
+        self.assertEqual(self._mode(self.key_path), 0o600)
+        with open(self.key_path) as f:
+            self.assertEqual(f.read(), "fake-key-pem")
 
 
 if __name__ == "__main__":

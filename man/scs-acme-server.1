@@ -1,4 +1,4 @@
-.TH SCS-ACME-SERVER 1 "September 2026" "sslcrtsrv 0.8.4" "SSLCrtSrv Manual"
+.TH SCS-ACME-SERVER 1 "December 2026" "sslcrtsrv 1.0.0" "SSLCrtSrv Manual"
 .SH NAME
 scs-acme-server \- RFC 8555 ACME protocol server for SSLCrtSrv
 .SH SYNOPSIS
@@ -33,9 +33,10 @@ is set to
 in
 .IR server_config.json ,
 and refuses to start without it. See
-.I ACME_SERVER_DESIGN.md
-in the project source for the full protocol design and reverse-proxy
-requirements.
+.I docs/Manual.MD
+(Section 4.6) in the project source for the reverse-proxy requirements, and
+.I docs/TECHNICAL_REFERENCE.md
+(Section 2.7) for the protocol design.
 .PP
 Certificate issuance for orders placed through this server is still carried
 out by
@@ -106,7 +107,7 @@ direct TCP peer address only.
 .BR scs-crtrequest (1),
 .BR scs-cltmanager (1)
 .PP
-.I ACME_SERVER_DESIGN.md
-in the project source has the full protocol design and rationale.
+.I docs/TECHNICAL_REFERENCE.md
+(Section 2.7) in the project source has the protocol design and rationale.
 .SH AUTHOR
 Garry Glendown

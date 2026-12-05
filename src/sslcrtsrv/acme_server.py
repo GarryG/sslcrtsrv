@@ -76,7 +76,7 @@ class AcmeServer:
             raise RuntimeError(
                 "acme_external_url is required when acme_enabled is true - it's the "
                 "externally-visible base URL (behind the mandatory reverse proxy, see "
-                "ACME_SERVER_DESIGN.md §8.1) every ACME resource URL is built from."
+                "docs/Manual.MD Section 4.6) every ACME resource URL is built from."
             )
 
         # Point the database layer at whatever data_dir/backend
@@ -88,7 +88,7 @@ class AcmeServer:
         os.makedirs(common_constants.DATA_DIR, exist_ok=True)
         database.init_database()
 
-        # internal/security/SECURITY_FINDINGS.md finding #18: IP pinning is only ever checked
+        # docs/internal/security/SECURITY_FINDINGS.md finding #18: IP pinning is only ever checked
         # against the direct TCP peer unless acme_trusted_proxy_ip is also
         # set - behind a reverse proxy (the mandatory deployment shape,
         # ACME_SERVER_DESIGN.md §8.1) that peer is the proxy itself, not the
@@ -99,7 +99,7 @@ class AcmeServer:
                 "One or more clients have an IP pin (allowed_source_ip) set, but "
                 "acme_trusted_proxy_ip is not configured - behind a reverse proxy, pins "
                 "are checked against the proxy's own address, not the real client, making "
-                "them ineffective. Set acme_trusted_proxy_ip to the proxy's address (Manual.MD "
+                "them ineffective. Set acme_trusted_proxy_ip to the proxy's address (docs/Manual.MD "
                 "Section 9.13) if this deployment sits behind one.")
 
         self.acme_listen = self.config.get('acme_listen', ACME_DEFAULT_LISTEN)

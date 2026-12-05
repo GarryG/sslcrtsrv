@@ -22,9 +22,14 @@ With maximum public TLS certificate lifetimes headed down to 47 days by 2029 (CA
 
 ## Documentation
 
-**[Manual.MD](Manual.MD)** is the authoritative reference for everything beyond this overview: architecture and protocol details, the security/encryption model, installation and deployment (Debian packages and tarballs), the full configuration and command-line reference, the `admintui` dashboard guide, the database schema, administration workflows, notifications, and troubleshooting.
+All documentation lives under [`docs/`](docs/):
 
-To get started, see the Manual's [Initial Setup Walkthrough](Manual.MD#43-initial-setup-walkthrough) (server init, client registration, first certificate request) and [Installation and Deployment](Manual.MD#4-installation-and-deployment) sections.
+- **[docs/Manual.MD](docs/Manual.MD)** - the authoritative reference for installing, configuring, and running SSLCrtSrv: installation and deployment (Debian/RPM packages and tarballs), the full configuration and command-line reference, the `admintui` dashboard guide, administration workflows, notifications, and troubleshooting.
+- **[docs/TECHNICAL_REFERENCE.md](docs/TECHNICAL_REFERENCE.md)** - architecture and protocol details, the security/encryption model, the database schema, and a comparison against alternative approaches.
+
+German translations of both are available as [docs/MANUAL.de.MD](docs/MANUAL.de.MD) (Handbuch) and [docs/TECHNICAL_REFERENCE.de.md](docs/TECHNICAL_REFERENCE.de.md) (Technische Referenz); the English versions are authoritative if the two ever differ.
+
+To get started, see the Manual's [Initial Setup Walkthrough](docs/Manual.MD#43-initial-setup-walkthrough) (server init, client registration, first certificate request) and [Installation and Deployment](docs/Manual.MD#4-installation-and-deployment) sections.
 
 ## Disclaimer and Disclosure
 

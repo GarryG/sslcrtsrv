@@ -31,10 +31,18 @@ LOCAL_SYSLOG_ADDRESS = "/dev/log"
 PACKAGE_LOGGER_NAME = "sslcrtsrv"
 
 
-def setup_tool_logging(config: dict, tool_name: str, console: bool = True) -> logging.Logger:
+def setup_tool_logging(config: dict, tool_name: str, console: bool = True,
+                        console_level: int = logging.INFO) -> logging.Logger:
     """Configures and returns the calling tool's shared logger, sending
     output to up to three destinations: console (always), a local rotating
     log file (unless explicitly disabled), and syslog (only if configured).
+
+    `console_level` filters the console handler only - the file and syslog
+    handlers always get everything at the logger's own level (INFO, set
+    below), regardless of what's passed here. This is what lets a tool offer
+    a quiet-by-default console (e.g. crtrequest.py's --verbose flag, which
+    passes logging.ERROR here unless given) while its log file keeps full
+    detail for later diagnosis either way.
 
     `tool_name` (e.g. "server", "acme_server", "crtrequest", "cltmanager")
     identifies the caller in the log file's name and the syslog message
@@ -91,6 +99,7 @@ def setup_tool_logging(config: dict, tool_name: str, console: bool = True) -> lo
     if console:
         stream_handler = logging.StreamHandler(sys.stdout)
         stream_handler.setFormatter(line_formatter)
+        stream_handler.setLevel(console_level)
         logger.addHandler(stream_handler)
 
     log_dir = config.get("log_dir", DEFAULT_LOG_DIR)
@@ -163,7 +172,8 @@ def setup_tool_logging(config: dict, tool_name: str, console: bool = True) -> lo
     return logger
 
 
-def setup_tool_logging_from_file(config_file_path: str, tool_name: str, console: bool = True) -> logging.Logger:
+def setup_tool_logging_from_file(config_file_path: str, tool_name: str, console: bool = True,
+                                  console_level: int = logging.INFO) -> logging.Logger:
     """Convenience wrapper for a CLI tool that doesn't already have the
     parsed server_config.json in hand (cltmanager.py/crtmanager.py/
     dbmigrate.py/admintui) - loads it tolerantly (silent {} fallback on a
@@ -178,7 +188,7 @@ def setup_tool_logging_from_file(config_file_path: str, tool_name: str, console:
             config = json.load(f)
     except (OSError, ValueError):
         config = {}
-    return setup_tool_logging(config, tool_name, console=console)
+    return setup_tool_logging(config, tool_name, console=console, console_level=console_level)
 
 
 def setup_server_logging(config: dict) -> logging.Logger:

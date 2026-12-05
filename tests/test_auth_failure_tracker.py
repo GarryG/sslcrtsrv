@@ -1,4 +1,4 @@
-"""Tests for common/auth_failure_tracker.py (internal/security/SECURITY_FINDINGS.md finding
+"""Tests for common/auth_failure_tracker.py (docs/internal/security/SECURITY_FINDINGS.md finding
 #17) and, since it's built directly on top of it, the generalization of
 common/http_abuse_tracker.py's HttpAbuseTracker to accept configurable
 thresholds (previously hardcoded module constants, with no prior test

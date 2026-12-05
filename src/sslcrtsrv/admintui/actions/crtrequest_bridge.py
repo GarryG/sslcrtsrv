@@ -53,8 +53,12 @@ async def stream_crtrequest(cert_name: str, staging: bool = False, force: bool =
     crtrequest.py checks DNS delegation by default now (skip_dns_check=False
     matches that default) - pass skip_dns_check=True for the equivalent of
     its --no-check-dns flag.
+
+    Always passes --verbose: crtrequest.py's own console output is errors-only
+    by default now, but this live progress modal needs the full step-by-step
+    detail it always showed before that default changed.
     """
-    cmd = ["--cert-name", cert_name]
+    cmd = ["--cert-name", cert_name, "--verbose"]
     if staging:
         cmd.append("--staging")
     if force:
@@ -70,8 +74,9 @@ async def stream_check_dns(cert_name: str = None, on_line=None):
     """Check DNS delegation via `crtrequest.py --check-dns-only`, for one
     certificate (cert_name given) or every certificate this server currently
     tracks (cert_name omitted) - never calls acme.sh or touches the
-    database, regardless of what it finds. See _stream_crtrequest_command()."""
-    cmd = ["--check-dns-only"]
+    database, regardless of what it finds. See _stream_crtrequest_command().
+    Always passes --verbose - see stream_crtrequest()'s docstring for why."""
+    cmd = ["--check-dns-only", "--verbose"]
     if cert_name:
         cmd += ["--cert-name", cert_name]
     return await _stream_crtrequest_command(cmd, on_line=on_line)

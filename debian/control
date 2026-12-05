@@ -53,7 +53,7 @@ Description: SSLCrtSrv server - certificate management server and admin tools
   * scs-admintui - full-screen terminal admin dashboard
   * scs-dbmigrate - one-time schema upgrades and cross-backend data
     migration for the database (SQLite by default; MySQL/MariaDB and
-    PostgreSQL are also supported, see Manual.MD)
+    PostgreSQL are also supported, see docs/Manual.MD)
   * scs-acme-server - optional RFC 8555 ACME protocol server, letting
     other ACME clients request certificates through this server instead
     of (or alongside) the native scs-client protocol

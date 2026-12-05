@@ -504,7 +504,7 @@ def main():
                               f'--notifier ops-pushover:pushover:api_token=abc,user_key=def. Repeat this '
                               f'flag once per notifier - each upserts just that named entry, existing ones '
                               f'are left alone. A notifier alone does nothing until routed to at least one '
-                              f'event with --notify-on. See Manual.MD for each type\'s fields.')
+                              f'event with --notify-on. See docs/Manual.MD for each type\'s fields.')
     parser.add_argument('--notify-on', action='append', default=None, dest='notify_on', metavar='EVENT:NAME[,NAME...]',
                          help=f'Route one event to one or more notifier names (by name, not type) - e.g. '
                               f'--notify-on error:ops-pushover,admin-email. EVENT is one of: '

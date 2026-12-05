@@ -509,6 +509,22 @@ def _acme_challenge_dns_name(domain: str) -> str:
         return f"*._acme-challenge.{domain[2:]}"
     return f"_acme-challenge.{domain}"
 
+def _required_challenge_dns_names(domain: str) -> list:
+    """Every DNS name that must carry a CNAME before `domain` can validate -
+    usually just _acme_challenge_dns_name()'s one name, but a wildcard
+    (*.example.com) needs a second, separate entry: Let's Encrypt (and ACME
+    DNS-01 generally) requires proof of control over the base domain itself
+    in addition to the wildcard, so the base name's own non-wildcard
+    challenge name (_acme-challenge.example.com) must also be delegated,
+    even when the base domain isn't itself a SAN on the certificate being
+    requested. The wildcard's own entry (*._acme-challenge.example.com) is
+    still required too - this adds to that check, it doesn't replace it.
+    """
+    names = [_acme_challenge_dns_name(domain)]
+    if domain.startswith("*."):
+        names.append(f"_acme-challenge.{domain[2:]}")
+    return names
+
 def _resolve_cname(name: str) -> Optional[str]:
     """The first CNAME hop for `name`, or None if it has no CNAME record at
     all (NXDOMAIN, a different record type, or the lookup simply timed
@@ -544,16 +560,19 @@ def _resolve_cname(name: str) -> Optional[str]:
     return result.stdout.strip().splitlines()[0].rstrip(".")
 
 def check_dns_delegation(fqdns: str) -> bool:
-    """Verify every domain in `fqdns` (comma-separated) has the CNAME entry
+    """Verify every domain in `fqdns` (comma-separated) has every CNAME entry
     acme.sh's --challenge-alias needs to complete DNS-01 validation - see
-    _acme_challenge_dns_name()/README for the exact naming scheme.
+    _required_challenge_dns_names()/README for the exact naming scheme. A
+    wildcard domain needs two entries, not one (see that function).
 
-    Logs one line per domain either way (info on success, warning/error on
-    failure) so a DNS check run is self-explanatory from its log output
-    alone. Returns True only if every domain's expected CNAME is present
-    and points at CHALLENGE_ALIAS; callers use a False return to skip
-    calling acme.sh for this certificate entirely rather than let a
-    half-configured domain fail there instead.
+    Logs one line per required DNS name either way (info on success,
+    warning/error on failure) so a DNS check run is self-explanatory from
+    its log output alone. If a wildcard's required base-domain name
+    coincides with that base domain already being its own, separate entry
+    in `fqdns`, it's only checked and logged once, not twice. Returns True
+    only if every required CNAME is present and points at CHALLENGE_ALIAS;
+    callers use a False return to skip calling acme.sh for this certificate
+    entirely rather than let a half-configured domain fail there instead.
     """
     crtrequest_config = load_crtrequest_config()
     challenge_alias = crtrequest_config.get('CHALLENGE_ALIAS')
@@ -562,9 +581,14 @@ def check_dns_delegation(fqdns: str) -> bool:
         return False
     expected_target = f"_acme-challenge.{challenge_alias}".rstrip(".")
 
-    all_ok = True
+    domains_by_challenge_name = {}
     for domain in get_domains_from_fqdns(fqdns):
-        challenge_name = _acme_challenge_dns_name(domain)
+        for challenge_name in _required_challenge_dns_names(domain):
+            domains_by_challenge_name.setdefault(challenge_name, []).append(domain)
+
+    all_ok = True
+    for challenge_name, domains in domains_by_challenge_name.items():
+        label = ", ".join(domains)
         try:
             target = _resolve_cname(challenge_name)
         except RuntimeError as e:
@@ -572,16 +596,16 @@ def check_dns_delegation(fqdns: str) -> bool:
             return False
 
         if target is None:
-            logger.warning(f"DNS check failed for {domain}: no CNAME record found at {challenge_name} - "
+            logger.warning(f"DNS check failed for {label}: no CNAME record found at {challenge_name} - "
                            f"add one pointing to {expected_target} before requesting this certificate.")
             all_ok = False
         elif target != expected_target:
-            logger.warning(f"DNS check failed for {domain}: {challenge_name} is a CNAME, but points to "
+            logger.warning(f"DNS check failed for {label}: {challenge_name} is a CNAME, but points to "
                            f"'{target}' instead of the expected '{expected_target}' - DNS-01 validation "
                            f"would fail.")
             all_ok = False
         else:
-            logger.info(f"DNS check OK for {domain}: {challenge_name} -> {target}")
+            logger.info(f"DNS check OK for {label}: {challenge_name} -> {target}")
     return all_ok
 
 def check_dns_for_certificates(cert_name=None) -> bool:
@@ -747,7 +771,8 @@ def _attempt_issue_or_renew(fqdns, client_id, cert_home_dir, acme_provider, stag
     _cleanup_placeholder()
     return False
 
-def process_certificates(cert_name=None, staging=False, force=False, debug=False, check_dns=True) -> bool:
+def process_certificates(cert_name=None, staging=False, force=False, debug=False, check_dns=True,
+                          counts: dict = None) -> bool:
     """Main function to process certificates needing attention.
 
     Returns True if every certificate handled ended up in a good state
@@ -755,6 +780,13 @@ def process_certificates(cert_name=None, staging=False, force=False, debug=False
     uses this to set the script's exit code, so a real acme.sh failure is
     never silently reported as success just because process_certificates()
     itself didn't raise.
+
+    `counts`, if given, is a dict with 'total'/'renewed'/'not_due'/'errors'
+    keys that this function increments as it goes - the --summary flag's
+    running tally. A certificate managed manually (acme_provider=MANUAL_
+    ACME_PROVIDER) counts toward 'not_due', same as one that's simply not
+    due yet: either way, nothing was attempted this run. Left None (the
+    default) for every caller that doesn't need the bookkeeping.
     """
     try:
         # Initialize database
@@ -777,6 +809,9 @@ def process_certificates(cert_name=None, staging=False, force=False, debug=False
             existing_cert = get_certificate(cert_name)
             if existing_cert and existing_cert.acme_provider == MANUAL_ACME_PROVIDER:
                 logger.info(f"Skipping {cert_name}: managed manually (acme_provider={MANUAL_ACME_PROVIDER})")
+                if counts is not None:
+                    counts['total'] += 1
+                    counts['not_due'] += 1
                 return True
             if database.is_acme_managed(cert_name):
                 # No longer a reason to skip issuance outright - the
@@ -785,11 +820,14 @@ def process_certificates(cert_name=None, staging=False, force=False, debug=False
                 # update_database_with_certificate_from_csr()'s matching
                 # guard, which keeps this issuance from disturbing the ACME
                 # order's own certificate). Logged for visibility only.
-                logger.info(f"{cert_name} also has a live ACME order (ACME_SERVER_DESIGN.md §6.4) - "
+                logger.info(f"{cert_name} also has a live ACME order (docs/TECHNICAL_REFERENCE.md Section 2.7.1) - "
                             f"proceeding with its own, independent traditional-protocol issuance")
             acme_provider = (existing_cert.acme_provider if existing_cert else None) or default_provider
             ok = _attempt_issue_or_renew(cert_name, None, cert_home_dir, acme_provider, staging, force, debug=debug,
                                           check_dns=check_dns)
+            if counts is not None:
+                counts['total'] += 1
+                counts['renewed' if ok else 'errors'] += 1
             logger.info("Certificate processing completed")
             return ok
 
@@ -834,19 +872,26 @@ def process_certificates(cert_name=None, staging=False, force=False, debug=False
 
             if existing_cert and existing_cert.acme_provider == MANUAL_ACME_PROVIDER:
                 logger.info(f"Skipping {fqdns}: managed manually (acme_provider={MANUAL_ACME_PROVIDER})")
+                if counts is not None:
+                    counts['total'] += 1
+                    counts['not_due'] += 1
                 continue
 
             if database.is_acme_managed(fqdns):
                 # See the matching comment at the single-certificate path
                 # above - this is now informational only, not a skip.
-                logger.info(f"{fqdns} also has a live ACME order (ACME_SERVER_DESIGN.md §6.4) - "
+                logger.info(f"{fqdns} also has a live ACME order (docs/TECHNICAL_REFERENCE.md Section 2.7.1) - "
                             f"proceeding with its own, independent traditional-protocol issuance")
 
             if not existing_cert:
                 # Brand new domain - never seen before
-                if not _attempt_issue_or_renew(fqdns, client_id, cert_home_dir, default_provider, staging, force,
-                                                debug=debug, check_dns=check_dns):
+                ok = _attempt_issue_or_renew(fqdns, client_id, cert_home_dir, default_provider, staging, force,
+                                              debug=debug, check_dns=check_dns)
+                if not ok:
                     all_ok = False
+                if counts is not None:
+                    counts['total'] += 1
+                    counts['renewed' if ok else 'errors'] += 1
                 continue
 
             acme_provider = existing_cert.acme_provider or default_provider
@@ -856,9 +901,13 @@ def process_certificates(cert_name=None, staging=False, force=False, debug=False
                 # Certificate row exists but has no actual certificate data (a
                 # placeholder from a previous failed attempt) - treat as a new request
                 logger.info(f"Certificate for {fqdns} has no actual certificate data, requesting it")
-                if not _attempt_issue_or_renew(fqdns, client_id, cert_home_dir, acme_provider, staging, force,
-                                                debug=debug, check_dns=check_dns):
+                ok = _attempt_issue_or_renew(fqdns, client_id, cert_home_dir, acme_provider, staging, force,
+                                              debug=debug, check_dns=check_dns)
+                if not ok:
                     all_ok = False
+                if counts is not None:
+                    counts['total'] += 1
+                    counts['renewed' if ok else 'errors'] += 1
                 continue
 
             # Certificate exists and has data - check if it's still valid
@@ -870,13 +919,20 @@ def process_certificates(cert_name=None, staging=False, force=False, debug=False
             except Exception as e:
                 logger.error(f"Error accessing validity_end_date for {fqdns}: {e}")
                 all_ok = False
+                if counts is not None:
+                    counts['total'] += 1
+                    counts['errors'] += 1
                 continue
 
             if not validity_end:
                 logger.info(f"Could not determine certificate validity for {fqdns}, proceeding with renewal")
-                if not _attempt_issue_or_renew(fqdns, client_id, cert_home_dir, acme_provider, staging, force,
-                                                debug=debug, check_dns=check_dns):
+                ok = _attempt_issue_or_renew(fqdns, client_id, cert_home_dir, acme_provider, staging, force,
+                                              debug=debug, check_dns=check_dns)
+                if not ok:
                     all_ok = False
+                if counts is not None:
+                    counts['total'] += 1
+                    counts['renewed' if ok else 'errors'] += 1
                 continue
 
             import pytz
@@ -884,11 +940,18 @@ def process_certificates(cert_name=None, staging=False, force=False, debug=False
             days_remaining = (validity_end - now).days
             if validity_end < now or days_remaining < 14:
                 logger.info(f"Certificate for {fqdns} needs renewal. Days remaining: {days_remaining if days_remaining >= 0 else 'expired'}")
-                if not _attempt_issue_or_renew(fqdns, client_id, cert_home_dir, acme_provider, staging, force,
-                                                debug=debug, check_dns=check_dns):
+                ok = _attempt_issue_or_renew(fqdns, client_id, cert_home_dir, acme_provider, staging, force,
+                                              debug=debug, check_dns=check_dns)
+                if not ok:
                     all_ok = False
+                if counts is not None:
+                    counts['total'] += 1
+                    counts['renewed' if ok else 'errors'] += 1
             else:
                 logger.info(f"Certificate for {fqdns} is still valid until {validity_end}. No renewal needed.")
+                if counts is not None:
+                    counts['total'] += 1
+                    counts['not_due'] += 1
 
         # ACME (RFC 8555) support: a separate pass over AcmeOrder rows,
         # alongside (not instead of) the traditional ClientCertificateRelation
@@ -931,6 +994,9 @@ def process_certificates(cert_name=None, staging=False, force=False, debug=False
                 if cert is None:
                     logger.error(f"Could not create/reuse certificate placeholder for ACME order "
                                  f"{order.id} ({order.fqdns})")
+                    if counts is not None:
+                        counts['total'] += 1
+                        counts['errors'] += 1
                     continue
 
                 result = request_new_certificate_from_csr(
@@ -941,15 +1007,22 @@ def process_certificates(cert_name=None, staging=False, force=False, debug=False
 
                 if success:
                     cert_dir = create_certificate_directory(cert_home_dir, cert.id)
-                    if not update_database_with_certificate_from_csr(
-                            cert_dir, order.fqdns, order.id, order.csr_key_fingerprint, is_staging=staging):
+                    order_ok = update_database_with_certificate_from_csr(
+                        cert_dir, order.fqdns, order.id, order.csr_key_fingerprint, is_staging=staging)
+                    if not order_ok:
                         all_ok = False
+                    if counts is not None:
+                        counts['total'] += 1
+                        counts['renewed' if order_ok else 'errors'] += 1
                 elif success is False:
                     logger.error(f"Failed to issue certificate for ACME order {order.id} ({order.fqdns}): "
                                  f"{error_message}")
                     database.record_acme_order_failure(order.id, error_message, max_attempts,
                                                         ACME_BASE_RETRY_SECONDS, ACME_MAX_RETRY_SECONDS)
                     all_ok = False
+                    if counts is not None:
+                        counts['total'] += 1
+                        counts['errors'] += 1
                 else:
                     # acme.sh's own RENEW_SKIP is not expected here - a
                     # freshly-finalized CSR is never "already up to date"
@@ -959,6 +1032,9 @@ def process_certificates(cert_name=None, staging=False, force=False, debug=False
                     database.record_acme_order_failure(order.id, message, max_attempts,
                                                         ACME_BASE_RETRY_SECONDS, ACME_MAX_RETRY_SECONDS)
                     all_ok = False
+                    if counts is not None:
+                        counts['total'] += 1
+                        counts['errors'] += 1
 
         logger.info("Certificate processing completed")
         return all_ok
@@ -1440,13 +1516,23 @@ def parse_arguments():
                             "relying on the next scheduled renewal run. Requires 'dig' (dnsutils/bind9-dnsutils).")
     parser.add_argument('--notify', action='store_true',
                        help="Also send an admin notification (see common/notify_utils.py, "
-                            "Manual.MD Section 10) if this run finishes with one or more "
+                            "docs/Manual.MD Section 10) if this run finishes with one or more "
                             "failures - routed via server_config.json's 'error' event, same "
                             "as the server process's own operational-error notifications. Off "
                             "by default: a normal interactive/admintui-triggered run already "
                             "shows errors directly (console output or the live progress modal) "
                             "- this is meant for unattended runs (e.g. cron) where nobody's "
                             "watching the console.")
+    parser.add_argument('--verbose', '-v', action='store_true',
+                       help="Show full step-by-step progress on the console, not just errors. "
+                            "By default the console only prints error lines - crtrequest.log "
+                            "(and syslog, if configured) always get full detail regardless of "
+                            "this flag.")
+    parser.add_argument('--summary', action='store_true',
+                       help="Print a short summary at the end of a normal issue/renew run - total "
+                            "certificates considered, how many were renewed/issued, how many weren't "
+                            "due yet, and how many errored. Always printed regardless of --verbose. "
+                            "Has no effect with --check-dns-only or --force-dns-refresh.")
     return parser.parse_args()
 
 def main():
@@ -1465,7 +1551,8 @@ def main():
     config = load_server_config(args.config)
 
     from .common.logging_utils import setup_tool_logging
-    setup_tool_logging(config, "crtrequest")
+    setup_tool_logging(config, "crtrequest",
+                       console_level=logging.INFO if args.verbose else logging.ERROR)
 
     # Attached only for --notify runs, so a summary of everything that went
     # wrong can be sent in one admin notification at the end - see
@@ -1494,8 +1581,16 @@ def main():
         elif args.force_dns_refresh:
             success = force_refresh_dns_token(args.cert_name, debug=args.debug_acme)
         else:
+            counts = {'total': 0, 'renewed': 0, 'not_due': 0, 'errors': 0} if args.summary else None
             success = process_certificates(args.cert_name, staging=args.staging, force=args.force,
-                                            debug=args.debug_acme, check_dns=not args.no_check_dns)
+                                            debug=args.debug_acme, check_dns=not args.no_check_dns,
+                                            counts=counts)
+            if counts is not None:
+                # Printed directly, not via logger - this is the requested
+                # payload of --summary, so it must always be visible
+                # regardless of --verbose's console-quieting default.
+                print(f"Summary: {counts['total']} total, {counts['renewed']} renewed, "
+                      f"{counts['not_due']} not due yet, {counts['errors']} error(s)")
 
         if success:
             logger.info("Script completed successfully")

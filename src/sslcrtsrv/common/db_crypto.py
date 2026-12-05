@@ -1,5 +1,5 @@
 # At-rest encryption for Certificate.private_key, using a dedicated RSA keypair
-# (NOT the server's own identity keypair in server_config.json - see internal/security/SECURITY_FINDINGS.md #3).
+# (NOT the server's own identity keypair in server_config.json - see docs/internal/security/SECURITY_FINDINGS.md #3).
 # crtmanager.py/crtrequest.py only ever need the public half to encrypt on write;
 # only server.py needs the private half to decrypt on retrieval.
 

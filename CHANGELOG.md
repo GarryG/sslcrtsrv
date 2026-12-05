@@ -2,6 +2,18 @@
 
 Generated from `debian/changelog` - see that file for Debian packaging detail omitted here.
 
+## 1.0.0 - 2026-12-05
+
+- fixed: crtrequest's DNS delegation check only verified a wildcard domain's own CNAME, not the base domain's - Let's Encrypt also requires the base domain's _acme-challenge CNAME even when it isn't itself a SAN
+- all man pages' version/date headers brought back in sync with the release they ship in
+- crtrequest: added --verbose/-v; console output is now error-only by default (crtrequest.log/syslog keep full detail either way)
+- crtrequest: added --summary, printing total/renewed/not-due/error counts for the run
+- removed the "Database initialized successfully" print() every tool emitted on every init_database() call - pure noise, not gated by --verbose since it never went through logging at all
+- documentation moved to docs/ (Manual.MD, TECHNICAL_REFERENCE.md); README and SECURITY stay at the top level
+- German translations of the manual and technical reference added (docs/MANUAL.de.MD, docs/TECHNICAL_REFERENCE.de.md)
+- fixed: broken table-of-contents links in the manual and technical reference
+- fixed: client retrieve wrote the certificate's private key file with the process umask (often world-readable) - it's now always written 0600
+
 ## 0.9.9 - 2026-10-25
 
 - admintui: Clients and Certificates tabs now support sorting by clicking a column header (Client ID/Type/Version/Last connection for Clients; FQDN/Last update/Provider for Certificates) - click again to reverse

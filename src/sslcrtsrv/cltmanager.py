@@ -225,7 +225,7 @@ def generate_registration_command(client_id=None, server_host=None, server_port=
     if not registration_secret:
         print(f"Error: no 'registration_secret' set in {config_file_path} - registration is "
               f"disabled until one is configured. Run 'scs-server init --registration-secret "
-              f"<secret>' (or rotate it, Manual.MD Section 9.5) first.")
+              f"<secret>' (or rotate it, docs/Manual.MD Section 9.5) first.")
         return False
 
     if not server_host:
@@ -257,7 +257,7 @@ def generate_registration_command(client_id=None, server_host=None, server_port=
     print()
     print("'confirm' shows both public-key fingerprints for comparison before accepting - "
           "verify them against what 'register' printed on the client before answering yes "
-          "(TECHNICAL_REFERENCE.md's Section 2.3.4).")
+          "(docs/TECHNICAL_REFERENCE.md's Section 2.3.4).")
     print()
     print("Note: --registration-secret is embedded above for one-line convenience - it will "
           "appear in the new host's shell history and process listing. client.py init's own "
@@ -630,7 +630,7 @@ def confirm_acme_client(client_id):
         "Note: confirming based on timing/context alone (e.g. \"exactly one new "
         "account just appeared, right when I expected one\") is a real, deliberate "
         "operational trust decision, not a completed cryptographic verification - "
-        "see Manual.MD for how to reproduce this thumbprint from a real client's "
+        "see docs/Manual.MD for how to reproduce this thumbprint from a real client's "
         "own account key if you want full cryptographic confirmation."
     )
 

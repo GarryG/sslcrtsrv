@@ -47,6 +47,18 @@ def write_secure_json(file_path: str, data: dict, indent: int = 2, mode: int = 0
     os.chmod(file_path, mode)
 
 
+def write_secure_text(file_path: str, content: str, mode: int = 0o600) -> None:
+    """Write text to a file with restricted permissions (owner-only by default).
+
+    The file is created with `mode` from the start, so new key material is never
+    briefly readable under the process umask; the chmod afterwards also tightens
+    an already-existing file, whose mode os.open() leaves untouched."""
+    fd = os.open(file_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, 'w') as f:
+        f.write(content)
+    os.chmod(file_path, mode)
+
+
 def get_fqdn() -> str:
     """Get the system's Fully Qualified Domain Name"""
     try:

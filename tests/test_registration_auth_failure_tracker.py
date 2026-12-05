@@ -1,5 +1,5 @@
 """Tests for the main protocol server's authentication-failure tracking
-(internal/security/SECURITY_FINDINGS.md finding #17) - common/server_utils.py's
+(docs/internal/security/SECURITY_FINDINGS.md finding #17) - common/server_utils.py's
 Server.auth_failure_tracker, incremented on a rejected registration
 (process_message()'s "register" branch) and checked in
 _accept_connections(). Exercises the real process_message()/

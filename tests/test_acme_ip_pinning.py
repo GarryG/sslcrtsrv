@@ -89,7 +89,7 @@ class TestRequestSourceIp(unittest.TestCase):
         self.assertEqual(_request_source_ip(handler, config), "127.0.0.1")
 
     def test_multi_hop_forwarded_header_is_untrusted_falls_back_to_peer(self):
-        # internal/security/SECURITY_FINDINGS.md finding #18: a correctly-configured single-tier
+        # docs/internal/security/SECURITY_FINDINGS.md finding #18: a correctly-configured single-tier
         # proxy that strips inbound X-Forwarded-For only ever emits one hop -
         # more than one means the proxy isn't stripping client-supplied
         # values, so none of it is trusted (a prior version of this function

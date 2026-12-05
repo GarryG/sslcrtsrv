@@ -389,7 +389,7 @@ def main():
                                      'package is saved to, in the current directory. If omitted, falls '
                                      'back to client_config.json\'s "update_package" key, or to '
                                      '"update_package_base" combined with this install\'s detected '
-                                     'package type (see TECHNICAL_REFERENCE.md Section 2.2.2).')
+                                     'package type (see docs/TECHNICAL_REFERENCE.md Section 2.2.2).')
     update_parser.add_argument('--update-command', default=None,
                                 help='Shell command to run after a newer package has been downloaded, '
                                      'to actually install it (e.g. "sudo dpkg -i sslcrtsrv-client_*.deb"). '

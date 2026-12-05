@@ -9,7 +9,7 @@ src/__pycache
 src/__pycache_/*
 src/crtrequest.log
 crtrequest.log
-notes.md
+docs/notes.md
 # Real secrets config - only crtrequest_config.json.dist (the template) should ever be tracked
 src/crtrequest_config.py
 src/crtrequest_config.json

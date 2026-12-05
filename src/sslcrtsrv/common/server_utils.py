@@ -92,7 +92,7 @@ class Server:
 
         # Tracks authentication-failure signals (a registration proof
         # mismatch, a rejected message signature) by source IP and blocks
-        # the offending /24 subnet after a few strikes - internal/security/SECURITY_FINDINGS.md
+        # the offending /24 subnet after a few strikes - docs/internal/security/SECURITY_FINDINGS.md
         # finding #17. Deliberately a separate tracker/threshold from
         # http_abuse_tracker above: these are higher-stakes events (someone
         # actively failing authentication, not just probing an unknown URL),
@@ -508,7 +508,7 @@ class Server:
                     # failure, a missing signature, and an unresolvable
                     # client_id (network_utils.py) - every one of those is
                     # an authentication-failure signal worth counting
-                    # toward this source IP's strikes (internal/security/SECURITY_FINDINGS.md
+                    # toward this source IP's strikes (docs/internal/security/SECURITY_FINDINGS.md
                     # finding #17), not just a silent disconnect.
                     self.auth_failure_tracker.record_bad_request(address[0])
                     break
@@ -778,7 +778,7 @@ class Server:
                 # A rejected registration (bad/missing proof, replayed
                 # nonce, expired timestamp, ...) is an authentication-
                 # failure signal worth counting toward this source IP's
-                # strikes (internal/security/SECURITY_FINDINGS.md finding #17) - "client
+                # strikes (docs/internal/security/SECURITY_FINDINGS.md finding #17) - "client
                 # already registered" is deliberately excluded, since that
                 # can legitimately happen to an honest client (e.g. a
                 # restart racing a retry) and isn't itself a sign of

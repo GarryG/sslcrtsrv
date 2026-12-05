@@ -1,4 +1,5 @@
 /internal        export-ignore
+/docs/internal   export-ignore
 /.gitlab-ci.yml  export-ignore
 /.gitlab-cy.yml  export-ignore
 

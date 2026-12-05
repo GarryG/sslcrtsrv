@@ -46,7 +46,7 @@ from .constants import (
 logger = logging.getLogger(__name__)
 
 # Tracks JWS signature/EAB-credential failures by source IP and blocks the
-# offending /24 subnet after a few strikes - internal/security/SECURITY_FINDINGS.md finding
+# offending /24 subnet after a few strikes - docs/internal/security/SECURITY_FINDINGS.md finding
 # #17. One instance per server process (module-level, since AcmeRequestHandler
 # is instantiated fresh per request by http.server - this must survive
 # across requests to actually count strikes).
@@ -236,7 +236,7 @@ def _request_source_ip(handler, config):
     header themselves. With `acme_trusted_proxy_ip` unset (the default),
     `X-Forwarded-For` is never consulted at all.
 
-    internal/security/SECURITY_FINDINGS.md finding #18: a single-tier reverse proxy that
+    docs/internal/security/SECURITY_FINDINGS.md finding #18: a single-tier reverse proxy that
     correctly strips any inbound X-Forwarded-For before appending its own
     hop will only ever emit exactly one entry here. More than one is a sign
     the proxy isn't stripping client-supplied values - i.e. a client could
@@ -373,7 +373,7 @@ def verify_acme_jws(session, handler, body_bytes, expected_url, account_required
         signature_ok = False
     if not signature_ok:
         # A rejected signature is an authentication-failure signal worth
-        # counting toward this source IP's strikes (internal/security/SECURITY_FINDINGS.md
+        # counting toward this source IP's strikes (docs/internal/security/SECURITY_FINDINGS.md
         # finding #17) - unlike the malformed-envelope/nonce failures above,
         # this specifically indicates someone signed with the wrong key.
         _acme_auth_failure_tracker.record_bad_request(handler.client_address[0])
@@ -624,7 +624,7 @@ def handle_new_account(handler, session, match, body):
                 or not acme_jose.verify_eab_jws(eab, url, result.jwk, hmac_key_bytes)):
             # Same reasoning as the JWS-signature failure above - a wrong/
             # guessed EAB credential is an authentication-failure signal
-            # (internal/security/SECURITY_FINDINGS.md finding #17).
+            # (docs/internal/security/SECURITY_FINDINGS.md finding #17).
             _acme_auth_failure_tracker.record_bad_request(handler.client_address[0])
             return _send_problem(handler, config, 400, 'malformed', 'Invalid externalAccountBinding')
         trust_grant = candidate_grant
@@ -1092,7 +1092,7 @@ class AcmeRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         # A subnet that's been repeatedly failing JWS/EAB authentication
-        # (internal/security/SECURITY_FINDINGS.md finding #17) - checked at the direct TCP
+        # (docs/internal/security/SECURITY_FINDINGS.md finding #17) - checked at the direct TCP
         # peer, same as the netblock ACL above, not the possibly-forwarded
         # acl_ip, since this is about the actual connecting source.
         if _acme_auth_failure_tracker.is_blocked(self.client_address[0]):

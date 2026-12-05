@@ -1,4 +1,4 @@
-# Authentication-failure tracking (internal/security/SECURITY_FINDINGS.md finding #17): a
+# Authentication-failure tracking (docs/internal/security/SECURITY_FINDINGS.md finding #17): a
 # source-IP-keyed lockout for actual auth-failure signals - a registration
 # proof mismatch, a rejected message signature, an ACME JWS/EAB mismatch -
 # reusing common/http_abuse_tracker.py's proven subnet-abuse state machine

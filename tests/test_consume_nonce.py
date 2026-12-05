@@ -1,4 +1,4 @@
-"""Tests for common/database.py's consume_nonce() (internal/security/SECURITY_FINDINGS.md
+"""Tests for common/database.py's consume_nonce() (docs/internal/security/SECURITY_FINDINGS.md
 finding #19) - it used to check-then-insert as two separate queries (a
 TOCTOU race under concurrent requests carrying the same nonce), now fixed
 to insert-first and rely on UsedNonce.nonce's existing primary-key

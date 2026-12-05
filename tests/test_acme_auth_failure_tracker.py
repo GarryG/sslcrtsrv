@@ -1,5 +1,5 @@
 """Tests for the ACME server's authentication-failure tracking
-(internal/security/SECURITY_FINDINGS.md finding #17) - common/acme_server_utils.py's
+(docs/internal/security/SECURITY_FINDINGS.md finding #17) - common/acme_server_utils.py's
 module-level _acme_auth_failure_tracker, incremented on JWS signature
 failure and checked in _dispatch(). Real end-to-end HTTP requests against a
 live AcmeRequestHandler, same harness as tests/test_acme_ip_pinning.py.

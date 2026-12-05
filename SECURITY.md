@@ -34,10 +34,10 @@ No PGP key is published at the moment. If a report needs to stay confidential ah
 - The Debian packaging's default file ownership/permissions and service configuration
 
 **Out of scope:**
-- Anything under `web_admin/` - the optional web admin UI isn't included in this public release (not yet considered functional; see `Manual.MD`)
+- Anything under `web_admin/` - the optional web admin UI isn't included in this public release (not yet considered functional; see `docs/Manual.MD`)
 - Vulnerabilities in third-party dependencies (`cryptography`, `sqlalchemy`, `acme.sh`, etc.) - please report those to the upstream project directly, though a heads-up here is still welcome so this project can track its exposure
 - Issues that require an attacker to already have root (or equivalent) access on the server or a client host
-- Gaps covered by `Manual.MD`'s documented deployment responsibilities (e.g. host firewalling, OS patching, physical access to the server)
+- Gaps covered by `docs/Manual.MD`'s documented deployment responsibilities (e.g. host firewalling, OS patching, physical access to the server)
 
 ## Disclosure
 

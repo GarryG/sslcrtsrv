@@ -252,3 +252,6 @@ server_config.json
 keysrv.db
 
 
+
+# Local working notes, not tracked
+docs/internal/issues/diff-design.mld

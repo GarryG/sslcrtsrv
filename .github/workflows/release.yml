@@ -6,17 +6,32 @@ name: Release packages
 # actual downloadable packages from that same tag and attaches them to that
 # release (creating it instead, if the publish script's own attempt didn't
 # run or wasn't authenticated).
+#
+# Can also be started by hand (Actions -> Release packages -> Run workflow)
+# for an existing tag, e.g. to rebuild after a fix to this workflow: the run
+# then uses the workflow from the selected branch (main) but builds the
+# given tag's sources.
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build, e.g. v1.0.2"
+        required: true
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build-deb:
     runs-on: ubuntu-latest
     container: debian:bookworm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
 
       - name: Install build dependencies
         run: |
@@ -36,7 +51,7 @@ jobs:
           mkdir -p artifacts/deb
           mv ../*.deb ../*.changes ../*.buildinfo artifacts/deb/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: deb-packages
           path: artifacts/deb/*
@@ -53,13 +68,17 @@ jobs:
       - name: Install build dependencies
         run: dnf install -y rpm-build rpmdevtools python3-devel python3-setuptools python3-rpm-macros git
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
+          ref: ${{ env.RELEASE_TAG }}
           fetch-depth: 0
 
       - name: Build RPM packages
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          # The checkout belongs to the runner's user, not the container's
+          # root - git refuses "dubious ownership" (exit 128) without this.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          VERSION="${RELEASE_TAG#v}"
           rpmdev-setuptree
           git archive --prefix="sslcrtsrv-${VERSION}/" -o "$HOME/rpmbuild/SOURCES/sslcrtsrv-${VERSION}.tar.gz" HEAD
           cp packaging/rpm/sslcrtsrv.spec "$HOME/rpmbuild/SPECS/"
@@ -70,7 +89,7 @@ jobs:
           mkdir -p artifacts/rpm
           find "$HOME/rpmbuild/RPMS" "$HOME/rpmbuild/SRPMS" -type f -name '*.rpm' -exec mv {} artifacts/rpm/ \;
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: rpm-packages
           path: artifacts/rpm/*
@@ -78,11 +97,12 @@ jobs:
   build-tarballs:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
+          ref: ${{ env.RELEASE_TAG }}
           fetch-depth: 0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
@@ -94,10 +114,10 @@ jobs:
 
       - name: Build plain source tarball
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${RELEASE_TAG#v}"
           git archive --prefix="sslcrtsrv-${VERSION}/" -o "dist/sslcrtsrv-${VERSION}-src.tar.gz" HEAD
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: source-tarballs
           path: dist/*
@@ -108,13 +128,14 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: artifacts
 
       - name: Attach packages to the GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
           # Creates the release if publish_public_repo.py's own best-effort
           # `gh release create` didn't run (e.g. not authenticated there),
           # or just adds these assets to it if it already exists.

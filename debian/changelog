@@ -1,4 +1,4 @@
-sslcrtsrv (1.0.2-1) UNRELEASED; urgency=medium
+sslcrtsrv (1.0.2-1) RELEASED; urgency=medium
 
   * new CSR mode: clients keep their private keys (scs-client request --csr,
     --key-name, --key-type); the server stores CSR and certificate per client

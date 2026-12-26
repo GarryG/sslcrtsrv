@@ -58,15 +58,18 @@ jobs:
 
   build-rpm:
     runs-on: ubuntu-latest
-    container: fedora:latest
+    # Pinned: the spec still uses %py3_build/%py3_install, which Fedora
+    # deprecates (see issue.md) - a newer release may drop them.
+    container: fedora:45
     steps:
-      # Must run before actions/checkout: fedora:latest has no git
+      # Must run before actions/checkout: the fedora image has no git
       # preinstalled, and actions/checkout silently falls back to a
       # non-git tarball download (no .git directory at all) when git isn't
       # available yet - which then makes the later `git archive` call fail
       # with "fatal: not a git repository".
       - name: Install build dependencies
-        run: dnf install -y rpm-build rpmdevtools python3-devel python3-setuptools python3-rpm-macros git
+        # Must cover every BuildRequires in packaging/rpm/sslcrtsrv.spec.
+        run: dnf install -y rpm-build rpmdevtools python3-devel python3-setuptools python3-rpm-macros systemd-rpm-macros git
 
       - uses: actions/checkout@v5
         with:

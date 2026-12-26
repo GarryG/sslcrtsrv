@@ -873,6 +873,25 @@ def set_client_ip_pin(client_id, allowed_ip):
         print(f"Client {client_id}'s IP pin has been cleared - ACME requests are no longer address-restricted.")
     return True
 
+def _relation_certificate_state(relation, cert):
+    """(valid_until, is_valid) of the certificate a relation's client
+    actually gets: the shared certificate in server-key mode, the relation's
+    own certificate in client-held-key (CSR) mode."""
+    if relation.csr_pem:
+        end = relation.cert_validity_end_date
+        if not relation.cert_pem or end is None:
+            return "N/A", False
+        from .common.database import _utcnow
+        return end, (not relation.cert_is_staging) and end > _utcnow()
+    valid_until = cert.validity_end_date if cert and cert.validity_end_date else "N/A"
+    return valid_until, _permission_cert_is_valid(cert)
+
+def _relation_status_text(relation):
+    status_text = "Requested" if relation.status == 0 else ("Active" if relation.status == 1 else "Inactive")
+    if relation.csr_pem and relation.last_issuance_error:
+        status_text += " (issuance failed)"
+    return status_text
+
 def _permission_cert_is_valid(cert):
     """True only for a real, currently-valid production certificate - the
     same definition admintui's client-overview counts use: exists, has
@@ -895,7 +914,8 @@ def get_client_permission_rows(client_id=None):
     own expiry (unchanged meaning), 'permission_expires'/'permission_active'
     describe ccr.permission_valid_until, now that it's actually enforced
     (see issue.md)."""
-    from .common.database import get_db_session, Client, Certificate, ClientCertificateRelation, permission_is_active
+    from .common.database import (get_db_session, Client, Certificate, ClientCertificateRelation,
+                                  permission_is_active, relation_key_mode)
     session = get_db_session()
     try:
         if client_id:
@@ -908,19 +928,17 @@ def get_client_permission_rows(client_id=None):
 
             rows = []
             for relation in relations:
-                # Determine status text - for pending requests (status=0), show as "Requested"
-                if relation.status == 0:
-                    status_text = "Requested"
-                else:
-                    status_text = "Active" if relation.status == 1 else "Inactive"
                 cert = session.query(Certificate).filter_by(fqdns=relation.fqdns).first()
+                valid_until, is_valid = _relation_certificate_state(relation, cert)
                 rows.append({
                     'fqdns': relation.fqdns,
                     'status': relation.status,
-                    'status_text': status_text,
-                    'valid_until': cert.validity_end_date if cert and cert.validity_end_date else "N/A",
+                    'status_text': _relation_status_text(relation),
+                    'key_mode': relation_key_mode(relation),
+                    'issuance_error': relation.last_issuance_error,
+                    'valid_until': valid_until,
                     'cert_id': cert.id if cert else "N/A",
-                    'is_valid': _permission_cert_is_valid(cert),
+                    'is_valid': is_valid,
                     'permission_expires': relation.permission_valid_until if relation.permission_valid_until else "Never",
                     'permission_active': permission_is_active(relation),
                 })
@@ -935,16 +953,18 @@ def get_client_permission_rows(client_id=None):
                 permissions = []
                 for relation in relations:
                     cert = session.query(Certificate).filter_by(fqdns=relation.fqdns).first()
+                    valid_until, is_valid = _relation_certificate_state(relation, cert)
                     permissions.append({
                         'fqdns': relation.fqdns,
                         'status': relation.status,
-                        'status_text': "Requested" if relation.status == 0 else (
-                            "Active" if relation.status == 1 else "Inactive"),
+                        'status_text': _relation_status_text(relation),
+                        'key_mode': relation_key_mode(relation),
+                        'issuance_error': relation.last_issuance_error,
                         # Only a real certificate ID for active permissions (status = 1) -
                         # for pending permissions (status = 0), there's nothing to point at yet
                         'cert_id': (cert.id or 'N/A') if relation.status == 1 and cert else 'N/A',
-                        'valid_until': cert.validity_end_date if cert and cert.validity_end_date else "N/A",
-                        'is_valid': _permission_cert_is_valid(cert),
+                        'valid_until': valid_until,
+                        'is_valid': is_valid,
                         'permission_expires': relation.permission_valid_until if relation.permission_valid_until else "Never",
                         'permission_active': permission_is_active(relation),
                     })
@@ -982,6 +1002,7 @@ def list_client_permissions(client_id=None):
         table.add_column("Cert Valid Until", style="yellow")
         table.add_column("Certificate ID", style="blue")
         table.add_column("Permission Expires", style="yellow")
+        table.add_column("Key", style="green")
 
         if not data['permissions']:
             console.print("[bold yellow]No permissions found for this client.[/bold yellow]")
@@ -991,7 +1012,7 @@ def list_client_permissions(client_id=None):
                 if perm['status'] == 1 and not perm['permission_active']:
                     status_text += " (expired)"
                 table.add_row(perm['fqdns'], status_text, str(perm['valid_until']), str(perm['cert_id']),
-                              str(perm['permission_expires']))
+                              str(perm['permission_expires']), perm['key_mode'])
 
         console.print(table)
         return True
@@ -1007,6 +1028,7 @@ def list_client_permissions(client_id=None):
         table.add_column("Crt Status", style="yellow")
         table.add_column("Certificate ID", style="blue")
         table.add_column("Permission Expires", style="yellow")
+        table.add_column("Key", style="green")
 
         for client_data in client_list:
             client_id_display = client_data['client_id'][:30] + "..." if len(client_data['client_id']) > 30 else client_data['client_id']
@@ -1015,7 +1037,7 @@ def list_client_permissions(client_id=None):
 
             # Add rows for each permission
             if not client_data['permissions']:
-                table.add_row(client_id_display, status, version, "No permissions", "N/A", "N/A", "N/A")
+                table.add_row(client_id_display, status, version, "No permissions", "N/A", "N/A", "N/A", "")
             else:
                 for i, perm in enumerate(client_data['permissions']):
                     cert_id = str(perm['cert_id']) if perm['cert_id'] else "N/A"
@@ -1024,9 +1046,10 @@ def list_client_permissions(client_id=None):
                         status_text += " (expired)"
                     expires = str(perm['permission_expires'])
                     if i == 0:
-                        table.add_row(client_id_display, status, version, perm['fqdns'], status_text, cert_id, expires)
+                        table.add_row(client_id_display, status, version, perm['fqdns'], status_text, cert_id, expires,
+                                      perm['key_mode'])
                     else:
-                        table.add_row("", "", "", perm['fqdns'], status_text, cert_id, expires)
+                        table.add_row("", "", "", perm['fqdns'], status_text, cert_id, expires, perm['key_mode'])
 
         console.print(table)
         return True

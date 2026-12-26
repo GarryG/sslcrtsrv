@@ -1,0 +1,12 @@
+[Unit]
+Description=SSLCrtSrv: scheduled certificate issuance/renewal pass
+Documentation=https://github.com/GarryG/sslcrtsrv
+
+[Timer]
+OnCalendar=*:0/10
+RandomizedDelaySec=60
+Persistent=true
+Unit=sslcrtsrv-crtrequest.service
+
+[Install]
+WantedBy=timers.target

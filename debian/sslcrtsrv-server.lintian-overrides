@@ -1,0 +1,5 @@
+# postinst hands certificate directories created by an earlier root-run
+# crtrequest.py to sslcrtsrv-issuer: only root-owned entries (`find -user root`),
+# with `chown -h` so a symlink is changed itself, never its target, and -xdev.
+# An entry the less privileged issuer could have planted is never root-owned.
+sslcrtsrv-server: recursive-privilege-change postinst:*

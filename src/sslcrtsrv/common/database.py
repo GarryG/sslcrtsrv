@@ -6,8 +6,9 @@ import fnmatch
 import hashlib
 import os
 import secrets
+import stat
 from datetime import datetime, timedelta, timezone
-from sqlalchemy import create_engine, Column, Integer, String, DateTime, Text, Boolean, CheckConstraint, ForeignKey, text, or_, case, inspect, func
+from sqlalchemy import create_engine, Column, Integer, String, DateTime, Text, Boolean, CheckConstraint, ForeignKey, text, or_, and_, case, inspect, func
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, relationship
@@ -15,7 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError, IntegrityError
 
 from .system_utils import ensure_secure_dir
 from .constants import (
-    DEFAULT_ACME_PROVIDER, SHARED_DIR_MODE, SHARED_FILE_MODE,
+    DEFAULT_ACME_PROVIDER, SHARED_DATA_DIR_MODE, SHARED_FILE_MODE,
     DB_ENCRYPTION_PUBLIC_KEY_FILE, DB_ENCRYPTION_PRIVATE_KEY_FILE,
 )
 from .db_crypto import encrypt_for_storage, decrypt_for_storage
@@ -310,6 +311,18 @@ class Certificate(Base):
     # primary ACME issuance-tracking mechanism (that's AcmeOrder/
     # AcmeCertificate).
     key_fingerprint = Column(String(128), nullable=True, index=True)
+    # --- Renewal timing (migration 0011_ari_renewal) ---
+    # When crtrequest.py renews this certificate: acme.sh's own
+    # Le_NextRenewTime (ARI-based when the CA offers ARI, RFC 9773), kept
+    # current by crtrequest.py's daily ARI re-check. NULL = no such time
+    # known (manual certificate, unreadable acme.sh conf) - the 14-day rule
+    # alone applies then. See crtrequest.py's renewal_due().
+    next_renewal_at = Column(DateTime, nullable=True)
+    # The CA's last suggested renewal window, as fetched by crtrequest.py.
+    ari_window_start = Column(DateTime, nullable=True)
+    ari_window_end = Column(DateTime, nullable=True)
+    # When crtrequest.py next asks the CA's renewalInfo endpoint.
+    ari_next_check_at = Column(DateTime, nullable=True)
 
     # Relationship with client_certificate_relations
     relations = relationship("ClientCertificateRelation", back_populates="certificate")
@@ -343,6 +356,42 @@ class ClientCertificateRelation(Base):
     # soon" once the server's own copy has since been renewed. NULL iff
     # last_download_at is NULL. See get_stale_certificate_downloads().
     last_download_validity_end_date = Column(DateTime)
+
+    # --- Client-held-key mode ("CSR mode", migration 0010_client_csr) ---
+    # A relation is in CSR mode when csr_pem is set: the client generated and
+    # keeps the private key and sent only this CSR (common/server_utils.py's
+    # handle_certificates_request()). crtrequest.py issues this client's own
+    # certificate from it with `acme.sh --signcsr` (process_csr_relations())
+    # and stores it in the cert_* columns below - per relation, since every
+    # CSR-mode client has its own key and therefore its own certificate. The
+    # shared Certificate row never holds this client's key (there is none on
+    # the server) and is never what handle_retrieve_request() serves to a
+    # CSR-mode client. NULL csr_pem = the original server-key mode.
+    csr_pem = Column(Text)
+    # Fingerprint of the CSR's public key (common/csr_utils.py's
+    # public_key_fingerprint() convention) - an issued certificate is only
+    # stored if its key matches this.
+    csr_key_fingerprint = Column(String(128))
+    csr_updated_at = Column(DateTime)
+    # Set when a new CSR (client rekey) replaces one that already has a
+    # certificate: the next crtrequest.py pass reissues immediately instead of
+    # waiting for the renewal window. Cleared by store_relation_certificate().
+    csr_reissue_pending = Column(Boolean, nullable=False, default=False)
+    cert_pem = Column(Text)
+    cert_intermediates = Column(Text)
+    cert_validity_end_date = Column(DateTime)
+    cert_key_fingerprint = Column(String(128))
+    cert_is_staging = Column(Boolean)
+    cert_issued_at = Column(DateTime)
+    last_issuance_attempt_at = Column(DateTime)
+    # acme.sh's output tail of the last failed issuance attempt; cleared on success.
+    last_issuance_error = Column(Text)
+    # Renewal timing of cert_pem (migration 0011_ari_renewal) - same meaning
+    # as the matching Certificate columns.
+    cert_next_renewal_at = Column(DateTime)
+    cert_ari_window_start = Column(DateTime)
+    cert_ari_window_end = Column(DateTime)
+    cert_ari_next_check_at = Column(DateTime)
 
     # Add check constraint using the proper SQLAlchemy syntax
     __table_args__ = (
@@ -393,6 +442,9 @@ class AcmeOrder(Base):
     last_issuance_attempt_at = Column(DateTime, nullable=True)
     last_issuance_error = Column(Text, nullable=True)
     next_issuance_attempt_at = Column(DateTime, nullable=True)  # NULL = eligible immediately
+    # RFC 9773 `replaces` from newOrder: the CertID of the certificate this
+    # order renews (migration 0011_ari_renewal). NULL if not sent or unknown.
+    replaces = Column(String(255), nullable=True, index=True)
 
 # Immutable, per-order certificate record (ACME_SERVER_DESIGN.md §4.3.1) -
 # NOT the same as the shared, mutable Certificate row, which gets
@@ -412,6 +464,20 @@ class AcmeCertificate(Base):
     key_fingerprint = Column(String(128), nullable=False, index=True)
     validity_end_date = Column(DateTime, nullable=False)
     created_at = Column(DateTime, default=_utcnow, nullable=False)
+    # --- ACME Renewal Information (RFC 9773, migration 0011_ari_renewal) ---
+    # This certificate's CertID (common/ari.py's ari_cert_id()) - what an
+    # ACME client puts in a renewalInfo URL and in newOrder's `replaces`.
+    ari_cert_id = Column(String(255), nullable=True, index=True)
+    # The upstream CA's suggested renewal window for this (relayed)
+    # certificate, fetched by crtrequest.py and served by scs-acme-server's
+    # renewalInfo endpoint. NULL until fetched (a computed window is served
+    # meanwhile).
+    ari_window_start = Column(DateTime, nullable=True)
+    ari_window_end = Column(DateTime, nullable=True)
+    ari_next_check_at = Column(DateTime, nullable=True)
+    # First download by the ACME client (migration 0012_acme_download_tracking);
+    # NULL = never fetched. See count_undownloaded_acme_certificates().
+    downloaded_at = Column(DateTime, nullable=True)
 
 # Makes the "one processing order per fqdns" rule atomic
 # (ACME_SERVER_DESIGN.md §4.4.1) - a plain lock table rather than a partial
@@ -529,7 +595,10 @@ def _has_last_download_at(inspector):
 # column check, since none of those migrations need the drop-table special
 # case 0005 needed.
 _SCHEMA_REVISIONS = [
-    ('head', lambda insp: _has_column(insp, 'clients', 'last_connection_ip')),
+    ('head', lambda insp: _has_column(insp, 'acme_certificates', 'downloaded_at')),
+    ('0011_ari_renewal', lambda insp: _has_column(insp, 'certificates', 'next_renewal_at')),
+    ('0010_client_csr', lambda insp: _has_column(insp, 'client_certificate_relations', 'csr_pem')),
+    ('0009_client_last_ip', lambda insp: _has_column(insp, 'clients', 'last_connection_ip')),
     ('0008_acme_trust_grants', lambda insp: _has_column(insp, 'clients', 'trust_grant_id')),
     ('0007_acme_ip_pinning', lambda insp: _has_column(insp, 'clients', 'allowed_source_ip')),
     ('0006_acme_support', lambda insp: _has_column(insp, 'clients', 'client_kind')),
@@ -611,12 +680,18 @@ def init_database(db_file_path=None):
     if _network_db_url is None:
         db_dir = os.path.dirname(db_file_path)
         if db_dir:
-            ensure_secure_dir(db_dir, mode=SHARED_DIR_MODE)
+            ensure_secure_dir(db_dir, mode=SHARED_DATA_DIR_MODE)
     check_schema_is_current(db_file_path)
     engine = get_db_engine(db_file_path)
     Base.metadata.create_all(engine)
     if _network_db_url is None and os.path.exists(db_file_path):
-        os.chmod(db_file_path, SHARED_FILE_MODE)
+        # The DB is shared by two service users (sslcrtsrv, sslcrtsrv-issuer);
+        # only its owner may chmod it, so the other one leaves it as-is.
+        if stat.S_IMODE(os.stat(db_file_path).st_mode) != SHARED_FILE_MODE:
+            try:
+                os.chmod(db_file_path, SHARED_FILE_MODE)
+            except PermissionError:
+                pass
 
 def get_db_session(db_file_path=None):
     """Get a database session"""
@@ -1026,6 +1101,12 @@ def update_certificate(fqdns, public_key, private_key, intermediates, validity_e
             certificate.is_staging = is_staging
             if key_fingerprint is not None:
                 certificate.key_fingerprint = key_fingerprint
+            # Renewal timing belongs to the previous certificate - crtrequest.py
+            # sets it again from acme.sh's state (set_renewal_state()).
+            certificate.next_renewal_at = None
+            certificate.ari_window_start = None
+            certificate.ari_window_end = None
+            certificate.ari_next_check_at = None
             session.commit()
             return True
         return False
@@ -1140,6 +1221,187 @@ def record_certificate_download(client_id, fqdns, validity_end_date):
     finally:
         session.close()
 
+def relation_key_mode(relation) -> str:
+    """'client' for a relation in client-held-key (CSR) mode, 'server' for the
+    original mode where the server generates and stores the private key."""
+    return 'client' if relation is not None and relation.csr_pem else 'server'
+
+def set_relation_csr(client_id, fqdns, csr_pem, csr_key_fingerprint, reissue_now=True):
+    """Store a client's CSR for one fqdns set, switching that relation to
+    client-held-key (CSR) mode. client_id is the numeric Client.id.
+
+    Creates the relation at status 0 (pending admin approval) if it doesn't
+    exist yet, ensuring the certificates placeholder row its fqdns foreign
+    key needs (create_certificate_entry()). An existing relation keeps its
+    status and permission expiry. When the relation already has a
+    certificate and the CSR's key changed (a client rekey), csr_reissue_pending
+    is set so crtrequest.py reissues on its next pass rather than waiting for
+    the renewal window - unless reissue_now is False (key-lifetime rotation,
+    `rekey --at-renewal`): then the new CSR is only used at the next
+    scheduled renewal. A pending flag already set stays set.
+
+    Returns (ok, created): created is True if a new relation was inserted."""
+    if create_certificate_entry(fqdns) is None:
+        return False, False
+    session = get_db_session()
+    try:
+        relation = session.query(ClientCertificateRelation).filter_by(client_id=client_id, fqdns=fqdns).first()
+        created = relation is None
+        if created:
+            relation = ClientCertificateRelation(client_id=client_id, fqdns=fqdns, status=0,
+                                                 permission_valid_until=None)
+            session.add(relation)
+        if relation.csr_pem != csr_pem:
+            if reissue_now and relation.cert_pem and relation.csr_key_fingerprint != csr_key_fingerprint:
+                relation.csr_reissue_pending = True
+            relation.csr_pem = csr_pem
+            relation.csr_key_fingerprint = csr_key_fingerprint
+            relation.csr_updated_at = _utcnow()
+        session.commit()
+        return True, created
+    except Exception as e:
+        print(f"Error storing CSR for client-certificate relation: {e}")
+        session.rollback()
+        return False, False
+    finally:
+        session.close()
+
+def get_csr_relations(fqdns=None):
+    """Every CSR-mode relation whose permission is currently active
+    (permission_is_active()) and whose client is a confirmed traditional
+    client - the set crtrequest.py's CSR pass considers for issuance.
+    Optionally limited to one fqdns. Returns detached (relation, client)
+    tuples, ordered by fqdns."""
+    session = get_db_session()
+    try:
+        query = (session.query(ClientCertificateRelation, Client)
+                 .join(Client, ClientCertificateRelation.client_id == Client.id)
+                 .filter(ClientCertificateRelation.csr_pem.isnot(None),
+                         ClientCertificateRelation.status == 1,
+                         Client.status == 'confirmed',
+                         Client.client_kind != 'acme',
+                         or_(ClientCertificateRelation.permission_valid_until.is_(None),
+                             ClientCertificateRelation.permission_valid_until > _utcnow())))
+        if fqdns is not None:
+            query = query.filter(ClientCertificateRelation.fqdns == fqdns)
+        return query.order_by(ClientCertificateRelation.fqdns, Client.client_id).all()
+    except Exception as e:
+        print(f"Error getting CSR-mode relations: {e}")
+        return []
+    finally:
+        session.close()
+
+def store_relation_certificate(client_id, fqdns, cert_pem, intermediates, validity_end_date,
+                               key_fingerprint, is_staging=False):
+    """Store the certificate issued from a CSR-mode relation's CSR. Refuses
+    (returns False) unless the certificate's key fingerprint matches the
+    relation's *current* csr_key_fingerprint - a certificate for a different
+    key (acme.sh signing the wrong CSR, or the client sent a new CSR while
+    this issuance was running) is never stored. On success clears
+    csr_reissue_pending and last_issuance_error."""
+    session = get_db_session()
+    try:
+        relation = session.query(ClientCertificateRelation).filter_by(client_id=client_id, fqdns=fqdns).first()
+        if relation is None or not relation.csr_pem:
+            return False
+        if relation.csr_key_fingerprint != key_fingerprint:
+            return False
+        now = _utcnow()
+        relation.cert_pem = cert_pem
+        relation.cert_intermediates = intermediates
+        relation.cert_validity_end_date = validity_end_date
+        relation.cert_key_fingerprint = key_fingerprint
+        relation.cert_is_staging = bool(is_staging)
+        relation.cert_issued_at = now
+        relation.last_issuance_attempt_at = now
+        relation.last_issuance_error = None
+        relation.csr_reissue_pending = False
+        relation.cert_next_renewal_at = None
+        relation.cert_ari_window_start = None
+        relation.cert_ari_window_end = None
+        relation.cert_ari_next_check_at = None
+        session.commit()
+        return True
+    except Exception as e:
+        print(f"Error storing CSR-mode certificate: {e}")
+        session.rollback()
+        return False
+    finally:
+        session.close()
+
+RENEWAL_STATE_FIELDS = ('next_renewal_at', 'ari_window_start', 'ari_window_end', 'ari_next_check_at')
+
+
+def _naive_utc(value):
+    if value is not None and value.tzinfo is not None:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+def set_renewal_state(fqdns, client_id=None, **fields):
+    """Write renewal-timing fields (any of RENEWAL_STATE_FIELDS; None
+    clears one) - on the Certificate row, or with client_id (clients.id) on
+    that client's CSR-mode relation (its cert_* columns). Aware datetimes are
+    stored as naive UTC. Returns False if the row doesn't exist."""
+    unknown = set(fields) - set(RENEWAL_STATE_FIELDS)
+    if unknown:
+        raise ValueError(f"unknown renewal state field(s): {', '.join(sorted(unknown))}")
+    session = get_db_session()
+    try:
+        if client_id is None:
+            row = session.query(Certificate).filter_by(fqdns=fqdns).first()
+            prefix = ''
+        else:
+            row = session.query(ClientCertificateRelation).filter_by(client_id=client_id, fqdns=fqdns).first()
+            prefix = 'cert_'
+        if row is None:
+            return False
+        for name, value in fields.items():
+            setattr(row, prefix + name, _naive_utc(value))
+        session.commit()
+        return True
+    except Exception as e:
+        print(f"Error storing renewal state: {e}")
+        session.rollback()
+        return False
+    finally:
+        session.close()
+
+def record_relation_issuance_failure(client_id, fqdns, error_message):
+    """Record a failed CSR-mode issuance attempt (time and error text) on
+    its relation, for admin listings. Returns False if no relation exists."""
+    session = get_db_session()
+    try:
+        relation = session.query(ClientCertificateRelation).filter_by(client_id=client_id, fqdns=fqdns).first()
+        if relation is None:
+            return False
+        relation.last_issuance_attempt_at = _utcnow()
+        relation.last_issuance_error = (error_message or "unknown error")[-4000:]
+        session.commit()
+        return True
+    except Exception as e:
+        print(f"Error recording CSR-mode issuance failure: {e}")
+        session.rollback()
+        return False
+    finally:
+        session.close()
+
+def get_csr_relation_dir_keys():
+    """{(certificate id, client db id)} for every relation in CSR mode,
+    regardless of status - the acme.sh home directories
+    (cert-<id>-c<client>) crtrequest.py's orphan cleanup must keep."""
+    session = get_db_session()
+    try:
+        rows = (session.query(Certificate.id, ClientCertificateRelation.client_id)
+                .join(Certificate, ClientCertificateRelation.fqdns == Certificate.fqdns)
+                .filter(ClientCertificateRelation.csr_pem.isnot(None)).all())
+        return {(cert_id, client_id) for cert_id, client_id in rows}
+    except Exception as e:
+        print(f"Error listing CSR-mode relation directories: {e}")
+        return None
+    finally:
+        session.close()
+
 def get_stale_certificate_downloads(days=21):
     """Every active (status==1, permission not expired - same condition as
     permission_is_active()) client-certificate relation whose last recorded
@@ -1187,16 +1449,20 @@ def get_stale_certificate_downloads(days=21):
 
     rows = []
     for relation, client, cert in results:
+        # A CSR-mode relation has its own certificate; the shared row's
+        # expiry belongs to someone else's certificate.
+        current_end = relation.cert_validity_end_date if relation.csr_pem else cert.validity_end_date
         rows.append({
             'client_id': client.client_id,
             'fqdns': relation.fqdns,
+            'key_mode': relation_key_mode(relation),
             'last_download_at': relation.last_download_at,
             'downloaded_validity_end_date': relation.last_download_validity_end_date,
-            'current_validity_end_date': cert.validity_end_date,
+            'current_validity_end_date': current_end,
             'is_renewed_since_download': (
                 relation.last_download_validity_end_date is not None
-                and cert.validity_end_date is not None
-                and relation.last_download_validity_end_date < cert.validity_end_date),
+                and current_end is not None
+                and relation.last_download_validity_end_date < current_end),
             'never_downloaded': relation.last_download_at is None,
         })
     return rows
@@ -1392,10 +1658,15 @@ def get_requested_certificate_rows():
     session = get_db_session()
     try:
         issued_fqdns = session.query(Certificate.fqdns).filter(Certificate.last_update.isnot(None))
+        # "Issued" means the shared Certificate row for server-key relations,
+        # but the relation's own certificate for CSR-mode ones.
         results = (session.query(ClientCertificateRelation, Client)
                    .join(Client, ClientCertificateRelation.client_id == Client.id)
                    .filter(or_(ClientCertificateRelation.status == 0,
-                               ~ClientCertificateRelation.fqdns.in_(issued_fqdns)))
+                               and_(ClientCertificateRelation.csr_pem.is_(None),
+                                    ~ClientCertificateRelation.fqdns.in_(issued_fqdns)),
+                               and_(ClientCertificateRelation.csr_pem.isnot(None),
+                                    ClientCertificateRelation.cert_pem.is_(None))))
                    .order_by(ClientCertificateRelation.permission_valid_until.desc()).all())
     except Exception as e:
         print(f"Error getting requested certificate rows: {e}")
@@ -1413,6 +1684,7 @@ def get_requested_certificate_rows():
             'status': status,
             'status_text': status_text,
             'valid_until': relation.permission_valid_until if relation.permission_valid_until else "N/A",
+            'key_mode': relation_key_mode(relation),
         })
     return rows
 
@@ -1942,7 +2214,7 @@ def set_client_allowed_ip(client_id, allowed_ip):
     finally:
         session.close()
 
-def create_acme_order(account_client_id, fqdns, identifiers_json, expires_at):
+def create_acme_order(account_client_id, fqdns, identifiers_json, expires_at, replaces=None):
     """Create a new AcmeOrder row (§5.7's newOrder), status='pending'.
     Returns the created order, fully loaded via session.refresh() before the
     session closes (see create_acme_account()'s docstring for why), or None
@@ -1955,6 +2227,7 @@ def create_acme_order(account_client_id, fqdns, identifiers_json, expires_at):
             identifiers_json=identifiers_json,
             status='pending',
             expires_at=expires_at,
+            replaces=replaces,
         )
         session.add(order)
         session.commit()
@@ -2093,6 +2366,7 @@ def insert_acme_certificate(order_id, certificate_pem, intermediates, key_finger
     """Insert this order's own immutable AcmeCertificate row (§4.3.1) - only
     ever called after mark_acme_order_valid() has returned True for the same
     order_id."""
+    from .ari import ari_cert_id
     session = get_db_session()
     try:
         session.add(AcmeCertificate(
@@ -2101,6 +2375,7 @@ def insert_acme_certificate(order_id, certificate_pem, intermediates, key_finger
             intermediates=intermediates,
             key_fingerprint=key_fingerprint,
             validity_end_date=validity_end_date,
+            ari_cert_id=ari_cert_id(certificate_pem),
         ))
         session.commit()
         return True
@@ -2108,6 +2383,115 @@ def insert_acme_certificate(order_id, certificate_pem, intermediates, key_finger
         print(f"Error inserting ACME certificate: {e}")
         session.rollback()
         return False
+    finally:
+        session.close()
+
+def get_acme_certificate_by_ari_cert_id(cert_id):
+    """(AcmeCertificate, its AcmeOrder) for an RFC 9773 CertID, or None."""
+    session = get_db_session()
+    try:
+        return (session.query(AcmeCertificate, AcmeOrder)
+                .join(AcmeOrder, AcmeOrder.id == AcmeCertificate.order_id)
+                .filter(AcmeCertificate.ari_cert_id == cert_id)
+                .first())
+    except Exception as e:
+        print(f"Error looking up ACME certificate by CertID: {e}")
+        return None
+    finally:
+        session.close()
+
+def acme_certificate_already_replaced(cert_id):
+    """True if an order that is being issued (processing) or whose
+    certificate the client has downloaded (valid, downloaded_at set) already
+    names this CertID in `replaces` (RFC 9773 alreadyReplaced). A
+    replacement that ended invalid, or was issued but never downloaded (the
+    client gave up waiting and lost its key), doesn't count - otherwise the
+    client could never renew that certificate again."""
+    session = get_db_session()
+    try:
+        return (session.query(AcmeOrder)
+                .outerjoin(AcmeCertificate, AcmeCertificate.order_id == AcmeOrder.id)
+                .filter(AcmeOrder.replaces == cert_id,
+                        AcmeOrder.finalized_at.isnot(None),
+                        or_(AcmeOrder.status == 'processing',
+                            and_(AcmeOrder.status == 'valid', AcmeCertificate.downloaded_at.isnot(None))))
+                .first()) is not None
+    finally:
+        session.close()
+
+def get_acme_certificates_for_ari_check(now=None):
+    """[(AcmeCertificate, AcmeOrder)] whose upstream ARI window should be
+    (re)fetched now: still valid, not superseded by a newer certificate of the
+    same account for the same fqdns, and ari_next_check_at empty or passed."""
+    now = _naive_utc(now) if now is not None else _utcnow()
+    session = get_db_session()
+    try:
+        rows = (session.query(AcmeCertificate, AcmeOrder)
+                .join(AcmeOrder, AcmeOrder.id == AcmeCertificate.order_id)
+                .filter(AcmeCertificate.validity_end_date > now)
+                .order_by(AcmeCertificate.created_at.desc(), AcmeCertificate.id.desc())
+                .all())
+        newest = {}
+        for cert, order in rows:
+            newest.setdefault((order.account_client_id, order.fqdns), cert.id)
+        return [(cert, order) for cert, order in rows
+                if newest[(order.account_client_id, order.fqdns)] == cert.id
+                and (cert.ari_next_check_at is None or cert.ari_next_check_at <= now)]
+    finally:
+        session.close()
+
+def set_acme_certificate_ari(acme_certificate_id, **fields):
+    """Write ari_window_start/ari_window_end/ari_next_check_at on an
+    AcmeCertificate (aware datetimes stored as naive UTC)."""
+    allowed = {'ari_window_start', 'ari_window_end', 'ari_next_check_at'}
+    if set(fields) - allowed:
+        raise ValueError(f"unknown field(s): {', '.join(sorted(set(fields) - allowed))}")
+    session = get_db_session()
+    try:
+        cert = session.query(AcmeCertificate).filter_by(id=acme_certificate_id).first()
+        if cert is None:
+            return False
+        for name, value in fields.items():
+            setattr(cert, name, _naive_utc(value))
+        session.commit()
+        return True
+    except Exception as e:
+        print(f"Error storing ACME certificate ARI window: {e}")
+        session.rollback()
+        return False
+    finally:
+        session.close()
+
+def mark_acme_certificate_downloaded(certificate_id):
+    """Record the first download of an ACME certificate (later downloads
+    keep the first time)."""
+    session = get_db_session()
+    try:
+        session.query(AcmeCertificate).filter(
+            AcmeCertificate.id == certificate_id, AcmeCertificate.downloaded_at.is_(None),
+        ).update({AcmeCertificate.downloaded_at: _utcnow()}, synchronize_session=False)
+        session.commit()
+    except Exception as e:
+        print(f"Error recording ACME certificate download: {e}")
+        session.rollback()
+    finally:
+        session.close()
+
+def count_undownloaded_acme_certificates(client_id, fqdns, since):
+    """How many certificates issued to this ACME account for exactly this
+    fqdns since `since` were never downloaded."""
+    session = get_db_session()
+    try:
+        return (session.query(AcmeCertificate)
+                .join(AcmeOrder, AcmeOrder.id == AcmeCertificate.order_id)
+                .filter(AcmeOrder.account_client_id == client_id,
+                        AcmeOrder.fqdns == fqdns,
+                        AcmeCertificate.downloaded_at.is_(None),
+                        AcmeCertificate.created_at >= _naive_utc(since))
+                .count())
+    except Exception as e:
+        print(f"Error counting undownloaded ACME certificates: {e}")
+        return 0
     finally:
         session.close()
 
@@ -2292,15 +2676,16 @@ def get_acme_order_rows(account_client_id=None):
     handler module (which itself imports this one - a cycle)."""
     session = get_db_session()
     try:
-        query = (session.query(AcmeOrder, Client)
+        query = (session.query(AcmeOrder, Client, AcmeCertificate.downloaded_at)
                   .join(Client, AcmeOrder.account_client_id == Client.id)
+                  .outerjoin(AcmeCertificate, AcmeCertificate.order_id == AcmeOrder.id)
                   .filter(AcmeOrder.status != 'invalid'))
         if account_client_id is not None:
             query = query.filter(AcmeOrder.account_client_id == account_client_id)
         results = query.order_by(AcmeOrder.created_at.desc()).all()
 
         rows = []
-        for order, client in results:
+        for order, client, downloaded_at in results:
             if order.status == 'pending':
                 relation = session.query(ClientCertificateRelation).filter_by(
                     client_id=order.account_client_id, fqdns=order.fqdns).first()
@@ -2317,6 +2702,7 @@ def get_acme_order_rows(account_client_id=None):
                 'expires_at': order.expires_at,
                 'issuance_attempts': order.issuance_attempts,
                 'last_issuance_error': order.last_issuance_error,
+                'downloaded_at': downloaded_at,
             })
         return rows
     except Exception as e:

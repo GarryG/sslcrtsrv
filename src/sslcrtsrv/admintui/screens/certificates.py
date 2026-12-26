@@ -9,7 +9,8 @@ from textual.reactive import reactive
 from textual.widgets import Button, DataTable, Input, Label, Static
 
 from ... import crtmanager
-from ...common.database import get_clients_for_certificate, permission_is_active, get_acme_issued_fqdns
+from ...common.database import get_clients_for_certificate, permission_is_active, get_acme_issued_fqdns, \
+    relation_key_mode
 from ..util.capture import silence_stdout
 from ..util.notify import notify_safe
 from ..util.table import current_row_key, restore_row_cursor, should_debounce_header_click, sort_text_key, \
@@ -66,7 +67,7 @@ class CertificatesView(Vertical):
             yield Button("Expired", id="filter-expired")
         table = ClickableDataTable(id="certs-table")
         table.cursor_type = "row"
-        labels = ("ID", "FQDN", "Valid until", "Last update", "Provider", "Origin")
+        labels = ("ID", "FQDN", "Valid until", "Last update", "Provider", "Renew at", "Origin")
         # add_columns() auto-generates an opaque ColumnKey per column, unrelated
         # to its label text - captured here (by label) so HeaderSelected/
         # _apply_sort() below can always look a column up by the actual key
@@ -120,7 +121,7 @@ class CertificatesView(Vertical):
             id_display = str(row['id']) if row['id'] is not None else ""
             origin = "ACME" if row['fqdns'] in acme_issued else "Traditional"
             cells = [id_display, row['fqdns_display'], row['validity_end_date_str'],
-                     row['last_update_str'], row['provider_str'], origin]
+                     row['last_update_str'], row['provider_str'], row['renewal_str'], origin]
 
             if row['is_expired']:
                 # Whole-row red, matching list_certificates()'s expired-row styling
@@ -273,7 +274,7 @@ class CertificateClientsModal(ModalScreen):
             yield Label(f"Clients with access to {self.fqdns}", classes="section-title")
             table = DataTable(id="cert-clients-table")
             table.cursor_type = "row"
-            table.add_columns("Client ID", "Status", "Permission Expires")
+            table.add_columns("Client ID", "Status", "Permission Expires", "Key", "Renew at")
             yield table
             yield Static("", id="cert-clients-empty", classes="empty-state")
             with Horizontal(classes="form-actions"):
@@ -291,7 +292,11 @@ class CertificateClientsModal(ModalScreen):
             if relation.status == 1 and not permission_is_active(relation):
                 status_text += " (expired)"
             valid_until = str(relation.permission_valid_until) if relation.permission_valid_until else "Never"
-            table.add_row(client.client_id, status_text, valid_until, key=client.client_id)
+            renew_at = (crtmanager.renewal_display(None, relation.cert_validity_end_date,
+                                                   relation.cert_next_renewal_at)
+                        if relation.cert_pem else "")
+            table.add_row(client.client_id, status_text, valid_until, relation_key_mode(relation), renew_at,
+                          key=client.client_id)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "close":

@@ -44,9 +44,8 @@ def _client_certificate_counts():
         if relation.status == 0:
             bucket['requested'] += 1
         elif relation.status == 1:
-            is_valid = bool(cert and cert.public_key and not cert.is_staging
-                             and crtmanager.check_certificate_validity(cert)
-                             and permission_is_active(relation))
+            _, cert_valid = cltmanager._relation_certificate_state(relation, cert)
+            is_valid = cert_valid and permission_is_active(relation)
             bucket['valid' if is_valid else 'invalid'] += 1
     return counts
 
@@ -338,13 +337,13 @@ class ClientPermissionsModal(ModalScreen):
             data = cltmanager.get_client_permission_rows(self.client_id)
             table = DataTable(id="perm-table")
             table.cursor_type = "row"
-            table.add_columns("FQDNs", "Status", "Cert Valid Until", "Certificate ID", "Permission Expires")
+            table.add_columns("FQDNs", "Status", "Cert Valid Until", "Certificate ID", "Permission Expires", "Key")
             for perm in (data['permissions'] if data else []):
                 status_text = perm['status_text']
                 if perm['status'] == 1 and not perm['permission_active']:
                     status_text += " (expired)"
                 cells = [perm['fqdns'], status_text, str(perm['valid_until']), str(perm['cert_id']),
-                         str(perm['permission_expires'])]
+                         str(perm['permission_expires']), perm['key_mode']]
                 if not perm['is_valid'] or not perm['permission_active']:
                     # Whole-row red, matching CertificatesView's expired-row styling
                     cells = [Text(c, style="red") for c in cells]
@@ -360,12 +359,16 @@ class ClientPermissionsModal(ModalScreen):
                     orders_table = DataTable(id="acme-orders-table")
                     orders_table.cursor_type = "row"
                     orders_table.add_columns("Order ID", "FQDNs", "Status", "Created", "Expires",
-                                              "Attempts", "Last error")
+                                              "Downloaded", "Attempts", "Last error")
                     for order in orders:
                         created = order['created_at'].strftime('%Y-%m-%d %H:%M') if order['created_at'] else 'N/A'
                         expires = order['expires_at'].strftime('%Y-%m-%d %H:%M') if order['expires_at'] else 'N/A'
+                        if order['downloaded_at']:
+                            downloaded = order['downloaded_at'].strftime('%Y-%m-%d %H:%M')
+                        else:
+                            downloaded = "never" if order['status'] == 'valid' else ""
                         orders_table.add_row(
-                            str(order['order_id']), order['fqdns'], order['status'], created, expires,
+                            str(order['order_id']), order['fqdns'], order['status'], created, expires, downloaded,
                             str(order['issuance_attempts']), order['last_issuance_error'] or "",
                             key=str(order['order_id']))
                     yield orders_table

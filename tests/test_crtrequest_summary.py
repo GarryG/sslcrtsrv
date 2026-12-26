@@ -90,6 +90,27 @@ class TestBatchModePath(CountsTestCase):
         self.assertEqual(counts['renewed'], counts['total'])
         self.assertEqual(counts['errors'], 0)
 
+    def test_acme_account_relation_is_not_issued_traditionally(self):
+        fqdns = f"acme-only-{secrets.token_hex(4)}.test"
+        account = database.create_acme_account(jwk_json="{}", thumbprint=secrets.token_hex(16))
+        database.add_client_certificate_relation(account.id, fqdns, status=1)
+        counts = self._fresh_counts()
+        with mock.patch.object(crtrequest, "_attempt_issue_or_renew") as stub:
+            result = crtrequest.process_certificates(counts=counts)
+        stub.assert_not_called()
+        self.assertTrue(result)
+        self.assertEqual(counts['total'], 0)
+
+    def test_fqdns_shared_with_traditional_client_is_still_issued_once(self):
+        fqdns = f"shared-{secrets.token_hex(4)}.test"
+        account = database.create_acme_account(jwk_json="{}", thumbprint=secrets.token_hex(16))
+        database.add_client_certificate_relation(account.id, fqdns, status=1)
+        self._add_relation(fqdns)
+        counts = self._fresh_counts()
+        with mock.patch.object(crtrequest, "_attempt_issue_or_renew", return_value=True) as stub:
+            crtrequest.process_certificates(counts=counts)
+        self.assertEqual([c.args[0] for c in stub.call_args_list], [fqdns])
+
     def test_still_valid_certificate_counts_as_not_due(self):
         fqdns = f"valid-{secrets.token_hex(4)}.test"
         self._add_relation(fqdns)

@@ -1,6 +1,6 @@
 # SSLCrtSrv Technical Reference
 
-*Version: 1.0.0 / Last Update: 2026-12-05* 
+*Version: 1.0.2 / Last Update: 2026-12-26* 
 
 This document holds the technical/background material split out of `Manual.MD` - protocol internals, the encryption model, the database schema, and the comparison against alternative approaches. None of it is needed for day-to-day installation, configuration, or administration (see `Manual.MD` for that) - it exists for anyone extending this codebase, auditing its security properties, evaluating it against alternatives, or otherwise needing to understand *why* and *how* it works rather than just *how to run it*.
 
@@ -40,6 +40,7 @@ Cross-references to `Manual.MD` and `ACME_SERVER_DESIGN.md` are called out expli
     - [2.4.3. ACME Issuance via acme.sh](#243-acme-issuance-via-acmesh)
     - [2.4.4. Certificate Retrieval and Client-Side Storage](#244-certificate-retrieval-and-client-side-storage)
     - [2.4.5. Renewal, Expiry, and Staging/Production Handling](#245-renewal-expiry-and-stagingproduction-handling)
+    - [2.4.6. Client-Held Keys (CSR Mode)](#246-client-held-keys-csr-mode)
   - [2.5. DNS-01 Delegation Design](#25-dns-01-delegation-design)
     - [2.5.1. CNAME Delegation Scheme](#251-cname-delegation-scheme)
     - [2.5.2. DNS Verification (default / --no-check-dns / --check-dns-only)](#252-dns-verification-default----no-check-dns----check-dns-only)
@@ -413,7 +414,7 @@ The response, like every other response in this protocol, is wrapped in the gene
 
 | `request_type` | `data` fields | Purpose |
 |---|---|---|
-| `certificates` (plural) | `client_id`, `domains` (comma-joined, sorted FQDNs) | Register interest in a new FQDNs set (`client.py request`) |
+| `certificates` (plural) | `client_id`, `domains` (comma-joined, sorted FQDNs), optional `csr` (PEM, Section 2.4.6) and `reissue` (`now`/`at_renewal`) | Register interest in a new FQDNs set (`client.py request`) |
 | `certificate` (singular) | `client_id`, `fqdns` | Read-only metadata for one already-authorized, already-issued FQDNs set |
 | `info` | `client_id`, `fqdns` | Same as `certificate` today - a separate `request_type` kept distinct for `client.py`'s own CLI ergonomics |
 | `retrieve` | `client_id`, `fqdns` | The actual key/certificate/intermediate data |
@@ -439,6 +440,8 @@ Every one of these responses shares the same envelope, `{"type": "response", "re
 
 `key` is the one field in this entire protocol that ever carries private key material - it exists only in a `retrieve` success response, is decrypted from at-rest storage (Section 2.3.3) at the exact moment this response is built, and never persists anywhere in decrypted form beyond that response object and whatever the client itself writes to disk (Section 2.4.4 - the key file is written owner-only, `0600`).
 
+**CSR mode fields** (Section 2.4.6): a `certificates` request with `csr` is answered with `key_mode: "client"`, `csr_key_fingerprint` and `reissue` - a server that ignores `csr` doesn't send `key_mode`, and `client.py` treats that as a failure. `certificate`/`info`/`listcerts` entries and `retrieve` responses carry `key_mode` (`"server"` or `"client"`). For a client-mode relation, `retrieve` returns the client's own certificate and chain with `key: null`, `key_present: false` and `cert_key_fingerprint` (SHA-256 of the certificate's DER SubjectPublicKeyInfo), which the client uses to pick its matching local key.
+
 **A vestigial shape worth knowing about**: `common/message_utils.py` also defines a standalone `MSG_LISTCERTS`/`create_listcerts_message()` producing a bare `{"type": "listcerts"}` message (no `request`/`request_type` wrapper). Nothing in this codebase actually sends that shape - `Client.list_certificates()` uses the `request`/`listcerts` form in the table above instead - and `Server.process_message()` would reject a real `{"type": "listcerts"}` message outright as an unrecognized top-level type if anything ever did send one. Documented here only so a packet capture (or a future integration) isn't misled by the unused constant; see `issue.md`.
 
 **`response`**, **`congestion`**: covered inline above (every `response` is the generic envelope shown throughout this section; `congestion`'s `{"type": "congestion", "delay": <seconds>}` shape is defined but never actually emitted by `server.py` today - Section 2.2.3's note on retry/congestion handling).
@@ -460,7 +463,7 @@ This is a hard guarantee, not just a default: `network_utils.py`'s `send_secure_
 
 #### 2.3.3. Database Encryption at Rest
 
-Only the `certificates.private_key` column is ever stored encrypted; `public_key` and `intermediates` are stored as plain PEM, since they aren't sensitive. Encryption uses a **third, dedicated keypair** - separate from every client/server identity keypair - generated once via `crtmanager.py init-db-key`. Only the public half is ever needed to *encrypt* a private key for storage (done by `crtmanager.py addlocal`/`update` and by `crtrequest.py` right after a successful `acme.sh` issuance), so any process that only ever writes certificates never needs the private half at all. Only `server.py` needs the private half, and only at the exact moment a confirmed, authorized client retrieves a certificate - the decrypted value is never persisted, only sent.
+Only the `certificates.private_key` column is ever stored encrypted; `public_key` and `intermediates` are stored as plain PEM, since they aren't sensitive. Encryption uses a **third, dedicated keypair** - separate from every client/server identity keypair - generated once via `crtmanager.py init-db-key`. Only the public half is ever needed to *encrypt* a private key for storage (done by `crtmanager.py addlocal`/`update` and by `crtrequest.py` right after a successful `acme.sh` issuance), so any process that only ever writes certificates never needs the private half at all. Only `server.py` needs the private half, and only at the exact moment a confirmed, authorized client retrieves a certificate - the decrypted value is never persisted, only sent. In CSR mode (Section 2.4.6) the server stores no private key at all: `client_certificate_relations` holds only the CSR and the issued certificate.
 
 Stored ciphertext is the literal prefix `ENC1:` followed by base64 of the same hybrid RSA+Fernet envelope described in Section 2.3.2. That prefix is what lets already-encrypted rows and not-yet-migrated legacy plaintext rows (from before this feature existed) be told apart without needing the key at all; `crtmanager.py migrate-encrypt-keys` (also reachable from `admintui`'s Maintenance tab) performs that one-time migration. If the DB-encryption keypair hasn't been set up yet, any operation that would need to encrypt or decrypt a private key fails immediately with a clear error pointing at `init-db-key`, rather than silently storing or serving a key in plaintext.
 
@@ -478,7 +481,9 @@ Confirming a registration (`cltmanager.py confirm`) is a deliberately separate, 
 
 Two base paths hold everything: `/etc/sslcrtsrv` (configuration and keys, overridable) and `/opt/sslcrtsrv` (runtime data - the database and every certificate's own `acme.sh` working directory, also overridable). The default permission model is strictly owner-only: directories `0700`, files `0600` - this is always what the client uses for its own configuration, since it contains the client's private key and nothing else needs to touch it.
 
-A handful of server-side paths (`server_config.json`, `keysrv.db`, and the DB-encryption keypair's *public* half) instead use a wider, group-shared mode (`0750`/`0660`) so that a separate process running under a different Unix account, but in the same Unix group, can also read and write them. Widening the mode bits alone does nothing by itself - it only has any effect once an administrator actually places both accounts in a shared group. The DB-encryption keypair's *private* half is the one exception kept strictly owner-only regardless: only `server.py` itself should ever be able to decrypt a stored certificate key.
+A handful of server-side paths (`server_config.json`, `keysrv.db`, the data and log directories, and the DB-encryption keypair's *public* half) instead use a wider, group-shared mode (directories `0750`/`0770`, files `0660`) so that a separate process running under a different Unix account, but in the same Unix group, can also read and write them. Widening the mode bits alone does nothing by itself - it only has any effect once both accounts actually share a group. The DB-encryption keypair's *private* half is the one exception kept strictly owner-only regardless (`sslcrtsrv`, `0600`): only the server processes - `scs-server` for `retrieve`, `scs-acme-server` for External Account Binding credentials - should ever decrypt anything stored with it.
+
+**Packaged servers use two service accounts.** `sslcrtsrv` runs the network-facing `scs-server` and `scs-acme-server`; `sslcrtsrv-issuer` runs `crtrequest.py` and is a member of the `sslcrtsrv` group. The split keeps the DNS API credentials (`crtrequest_config.json`, `sslcrtsrv-issuer` only, `0600`) and the per-certificate `acme.sh` directories (`cert_home_dir`, `0700`) out of reach of the internet-facing processes: a compromised server process can still cause a certificate to be issued, since issuance follows database state, but it can't take over the DNS zone. The protection is one-way - `sslcrtsrv-issuer` reads `server_config.json`, including the server's identity key, through the shared group, as does any web_admin user placed in it. `/etc/sslcrtsrv` (`2750`) and `/opt/sslcrtsrv` plus its `logs/` (`2770`) are setgid, so files `root` creates there inherit the `sslcrtsrv` group; the data and log directories are group-writable because the issuer writes the SQLite journal, its run lock and its log there. `crtrequest.py` switches to `sslcrtsrv-issuer` when started as root and always runs with umask `0007`. `Manual.MD`'s Section 8.1 lists every path's owner and mode.
 
 #### 2.3.6. Protocol Security Analysis: Impersonation Resistance and Malformed-Input Handling
 
@@ -557,10 +562,10 @@ Approving a client-initiated request is simply running `assign` again on the sam
 Certificates reach the database in one of two ways:
 
 - **Manual** (`crtmanager.py addlocal`/`update`): reads existing key/certificate/intermediate files directly, extracts the FQDNs from the certificate itself. `acme.sh` is never involved.
-- **Automated** (`crtrequest.py`): for every approved (`status=1`) FQDNs set (batch mode - e.g. from cron), or one specific set (`--cert-name`, e.g. `admintui`'s "Issue now"):
+- **Automated** (`crtrequest.py`, running as `sslcrtsrv-issuer` - Section 2.3.5 - and never more than one pass at a time, `Manual.MD`'s Section 6.5): for every FQDNs set approved (`status=1`) for a traditional client (batch mode - e.g. from the shipped timer or cron; an ACME account's approvals are skipped, its certificates are issued from its own CSRs, Section 2.7), or one specific set (`--cert-name`, e.g. `admintui`'s "Issue now"):
   1. Creates or reuses a `certificates` row - a "placeholder" if brand new, with empty key/certificate data and a stub validity date.
   2. Unless `--no-check-dns` was given, verifies DNS delegation first (Section 2.5.2); a certificate missing it is skipped with a warning, and nothing else in this list happens for it.
-  3. Invokes `acme.sh --issue`/`--renew` with `--home` pointed at that certificate's own dedicated working directory (`cert_home_dir/cert-<id>`) and `--dns dns_pdns` (`Manual.MD`'s Section 2.3.3), passing the DNS provider's credentials as environment variables.
+  3. Invokes `acme.sh --issue`/`--renew` with `--home` pointed at that certificate's own dedicated working directory (`cert_home_dir/cert-<id>`) and `--dns dns_pdns` (`Manual.MD`'s Section 2.3.3), passing the DNS provider's credentials as environment variables. Certificates issued from a CSR use separate homes instead: `cert-<id>-acme-a<account id>` for ACME server orders and `cert-<id>-c<client db id>` for CSR mode. A shared home would let acme.sh sign a CSR built from a stored domain key instead of the supplied one; in addition, a certificate whose public key differs from the CSR's is discarded.
   4. On success, reads the resulting files back off disk, encrypts the private key for storage (Section 2.3.3), and updates the `certificates` row.
   5. On any failure - `acme.sh` itself failing, or succeeding but leaving no certificate file behind - removes only the placeholder row created in step 1, **never** the client's own `client_certificate_relations` row, so a certificate that has never actually been issued always stays visible as a pending request rather than silently disappearing from view.
 
@@ -578,13 +583,28 @@ The private key file (`--key`, or the key file `--all` produces) is written via 
 
 `--exec <command>` runs a shell command after a real (non-skipped) write - typically to reload whatever service consumes the certificate.
 
+**Verified installation** (`--service-check`, `common/service_check.py`'s `install_with_service_check()`, `Manual.MD`'s Section 9.16): when at least one destination file exists, every target must first complete a TLS handshake (`precheck()`, up to 3 attempts); its leaf certificate's SHA-256 (DER) is recorded, and on failure nothing is written. Existing files are copied to `<path>.sslcrtsrv-bak` (`shutil.copy2`), the new files are written and `--exec` runs; `wait_for_certificate()` then polls every target every 2 seconds, each connection with a 10-second timeout, until it presents the new certificate's fingerprint or `--service-timeout` has passed. On success the backups are deleted and, in CSR mode, the new key is marked active. Otherwise the backups are moved back (`os.replace`), new files without a previous version are removed, `--exec` runs again, and the targets must present their pre-check fingerprints - result `rolled_back` (exit `11`) or `service_failed` (exit `12`, also when there was nothing to restore); CSR mode then keeps the previous `active_fp`. The handshake uses `CERT_NONE` with the given SNI, so expired, self-signed and staging certificates compare the same way. STARTTLS (`smtp`: EHLO/STARTTLS, `imap`: `a1 STARTTLS`, `pop3`: STLS, `ftp`: AUTH TLS) is spoken over the raw socket before the handshake, so the SNI is the certificate's name, not the connected IP. `_run_dispatch_and_notify()` sends exits 11 and 12 as the `error` event with a specific subject (`_Outcome.subject`).
+
 **Download tracking**: every successful `retrieve` (the private key actually decrypted and returned - not a rejected/failed one) records `last_download_at` and a snapshot of the certificate's `validity_end_date` *at that moment* onto the client's `client_certificate_relations` row (Section 3.3). Since a renewal overwrites `certificates.validity_end_date` in place, this snapshot is what lets `scs-crtmanager warn-stale-downloads` (`Manual.MD`'s Section 6.3) later tell that a client is still running whatever copy it fetched then, even after the server's own certificate has since moved on - something the live `certificates` row alone can't reveal. A failed retrieval attempt (no permission, certificate not found, decryption failure) never touches this - only a real, successful handoff of key material does.
 
 #### 2.4.5. Renewal, Expiry, and Staging/Production Handling
 
-`crtrequest.py`'s batch mode renews any certificate within 14 days of its `validity_end_date`, or when no valid date is recorded at all. `--staging` requests from the CA's staging/test environment instead of production, and never overwrites an existing, still-valid production certificate unless `--force` is also given; a production request, conversely, always overwrites an existing staging certificate, forcing a real re-issuance rather than trusting `acme.sh`'s own "nothing changed" skip logic (which would otherwise leave the old staging certificate in place). Whether a stored certificate actually is a staging one (`is_staging`) is corrected based on inspecting the real, issued certificate's issuer field against a list of known staging-CA issuer strings, rather than just trusting whichever flag was passed in - so this can't silently drift out of sync with what's actually on disk.
+`crtrequest.py`'s batch mode renews a certificate when `renewal_due()` says so: it is expired or has no valid date, its stored renewal time (`next_renewal_at`) has passed, or fewer than 14 days are left - the earliest of these wins.
+
+`next_renewal_at` follows ACME Renewal Information (ARI, RFC 9773). After every issuance `acme.sh` fetches the CA's suggested window, picks a random time inside it and saves it as `Le_NextRenewTime` in the domain conf of the certificate's `--home` (its own default schedule when the CA has no ARI); `crtrequest.py` copies that into `next_renewal_at` (`record_issued_renewal_state()`), and also on the first pass for a certificate that has none yet. Before each due check, `refresh_renewal_state()` asks the CA's `renewalInfo` endpoint again (`common/ari.py`: RFC 9773 CertID from the certificate's Authority Key Identifier and serial; directory from the conf's `Le_API`, so staging and production are kept apart) once `ari_next_check_at` has passed. Like `acme.sh`'s own `renew()`, it keeps a stored time inside the new window and otherwise picks a new random time in it. The next check follows `Retry-After`, bounded to 1-24 hours (24 hours by default, 6 hours after a failed fetch, which leaves the stored time unchanged). A renewal decided this way always passes `--force` to `acme.sh`, so its own saved schedule can't turn it into a RENEW_SKIP. CSR-mode certificates (Section 2.4.6) use the same rules with the relation's `cert_*` columns. Certificates relayed to ACME accounts are renewed by the ACME client itself; for them `crtrequest.py` only fetches the upstream window once a day (`refresh_acme_certificate_windows()`), which `scs-acme-server` serves at `renewal-info` (Section 2.7.2). `--staging` requests from the CA's staging/test environment instead of production, and never overwrites an existing, still-valid production certificate unless `--force` is also given; a production request, conversely, always overwrites an existing staging certificate, forcing a real re-issuance rather than trusting `acme.sh`'s own "nothing changed" skip logic (which would otherwise leave the old staging certificate in place). Whether a stored certificate actually is a staging one (`is_staging`) is corrected based on inspecting the real, issued certificate's issuer field against a list of known staging-CA issuer strings, rather than just trusting whichever flag was passed in - so this can't silently drift out of sync with what's actually on disk.
 
 `--force-dns-refresh` is a separate, deliberate operation - not part of routine renewal - that forces a real re-issuance against every affected certificate specifically to push a freshly rotated DNS-provider token into `acme.sh`'s own saved state immediately, rather than waiting for each certificate's natural renewal window.
+
+#### 2.4.6. Client-Held Keys (CSR Mode)
+
+An opt-in alternative per client and FQDNs set, chosen by the client. The client generates the private key (`common/client_keystore.py`; default ECDSA P-256) and sends a CSR with its `certificates` request. The server never receives the key.
+
+- **Request:** `common/server_utils.py` validates the CSR (`common/csr_utils.py`'s `validate_client_csr()`): valid signature; SAN set equals the requested FQDNs exactly (case-insensitive, no extras or omissions); key RSA ≥ 2048 or EC P-256/P-384; key not the client's identity key. It then stores the CSR on the client's relation (`set_relation_csr()`), creating the relation at `status=0` if needed. A CSR with a new key on a relation that already has a certificate sets `csr_reissue_pending` when `reissue` is `now` (the default); with `at_renewal` it only replaces the stored CSR, which the next scheduled renewal signs. An unknown `reissue` value is rejected.
+- **Issuance:** `crtrequest.py`'s CSR pass (after the traditional loop, and for `--cert-name`) handles every approved relation of a confirmed, non-ACME client with a CSR that has no certificate, a pending reissue, or is due for renewal (Section 2.4.5; `csr_relation_needs_issuance()`). It runs `acme.sh --signcsr --force` in `cert-<id>-c<client db id>`, checks that the certificate's key fingerprint equals `csr_key_fingerprint`, and stores certificate and chain on the relation (`store_relation_certificate()`). A failure is recorded in `last_issuance_attempt_at`/`last_issuance_error`; the batch pass retries after one hour, `--cert-name` immediately. The traditional batch loop skips relations with a CSR; a certificate with only CSR-mode clients gets no server-key issuance. The shared `certificates` row is updated only if it holds no server key, so listings show a date even for CSR-only certificates.
+- **Retrieval:** served from the relation's own columns, never from `certificates`; download tracking uses `cert_validity_end_date`. The client matches `cert_key_fingerprint` against its local keys, validates the bundle with that key, and writes nothing if none matches.
+- **Key change:** `client.py rekey` creates a new key and sends a new CSR per certificate with `reissue: now` (`--at-renewal`: `at_renewal`); old keys are kept until `retrieve` installs a certificate for the new key (keys are stored by fingerprint, `<key dir>/<name>/<fingerprint>.key`).
+- **Key lifetime:** every key records `created_at` and `lifetime_months` (1-36, default `csr_defaults.key_lifetime_months` or 12). `client.py retrieve` first calls `_rotate_keys()`: `rotate_expired_keys()` creates a new key for every name in use whose lifetime has passed, and every certificate whose `csr_fp` differs from its key's current fingerprint (`certificates_needing_csr()`) gets a new CSR with `reissue: at_renewal`. A CSR that isn't accepted keeps `csr_fp` unchanged and is sent again on the next run. Errors there don't change `retrieve`'s exit code.
+- **Rate limits:** each CSR-mode client gets its own certificate for the same names, so Let's Encrypt's duplicate-certificate limit (5 per week) applies across clients. `crtrequest.py` warns when more than 5 CSR relations share one FQDNs set.
 
 ### 2.5. DNS-01 Delegation Design
 
@@ -643,7 +663,7 @@ flowchart TB
 
 `scs-acme-server` reads and writes the *same* database as everything else (Section 3) - there is no separate ACME database, and no separate `init` subcommand: it reads `acme_*` fields directly out of the same `server_config.json` the traditional server uses (`Manual.MD`'s Section 5.1/4.6). Certificate issuance itself still goes through `crtrequest.py` (Section 2.4.3) - `scs-acme-server` never invokes `acme.sh` itself; it only accepts orders and CSRs, and `crtrequest.py`'s existing cron-driven pass (`Manual.MD`'s Section 9.3) picks them up alongside its traditional-protocol work, in the same run. An ACME account is simply a `Client` row with `client_kind='acme'` (Section 2.7.3) - `cltmanager.py`/`admintui`'s client-listing views show ACME accounts and traditional clients side by side, distinguished by this field.
 
-**A certificate's FQDNs set can be managed by both interfaces independently, each with its own certificate.** Each side protects only its own write to the shared `certificates` row: `scs-acme-server`'s CSR-relay issuance skips updating that row if it already holds a traditional-protocol (or manually-imported) private key, since an ACME client's own certificate is always served from its own separate `acme_certificates` record regardless; the traditional issuance loop simply writes its own real key+cert as usual, since nothing on the ACME side ever reads from the shared row to deliver its own certificate. `database.is_acme_managed(fqdns)` reports whether a live ACME order exists for an fqdns, used by `crtrequest.py`'s traditional-issuance loop purely for an informational log line - see `ACME_SERVER_DESIGN.md`'s §6.4 ("Coexistence with the traditional protocol") for the full mechanism.
+**A certificate's FQDNs set can be managed by both interfaces independently, each with its own certificate.** Each side protects only its own write to the shared `certificates` row: `scs-acme-server`'s CSR-relay issuance skips updating that row if it already holds a traditional-protocol (or manually-imported) private key, since an ACME client's own certificate is always served from its own separate `acme_certificates` record regardless; the traditional issuance loop simply writes its own real key+cert as usual, since nothing on the ACME side ever reads from the shared row to deliver its own certificate. The traditional batch pass only acts on approvals of traditional clients, never on an ACME account's own - an FQDNs set approved only for ACME accounts gets no traditional issuance. `database.is_acme_managed(fqdns)` reports whether a live ACME order exists for an fqdns, used by `crtrequest.py`'s traditional-issuance loop purely for an informational log line - see `ACME_SERVER_DESIGN.md`'s §6.4 ("Coexistence with the traditional protocol") for the full mechanism.
 
 #### 2.7.2. Protocol Flow and Endpoints
 
@@ -680,12 +700,13 @@ Every endpoint below lives under `acme_external_url`'s path prefix (`Manual.MD`'
 | `new-account` | `POST` | Registers a new ACME account - open, unauthenticated self-registration (any JWK can register), exactly like the traditional protocol's own `register` (Section 2.2.3) is open to any key. What actually grants access is the same as there too: a human admin's confirmation (below). |
 | `account/<id>` | `POST` (POST-as-GET or update) | Fetch or update (contact info only) an account. |
 | `account/<id>/orders` | `POST` (POST-as-GET) | List this account's orders - bounded (Section 2.7.3), not a full unbounded history. |
-| `new-order` | `POST` | Create a new order for one or more DNS identifiers. Rejected outright if any identifier fails basic syntactic validation (RFC 1035/1123 label syntax, length limits, a single leftmost wildcard, IDNA-encoded Unicode domains, no IP-address literals - `Manual.MD`'s Section 11.5). Coexists freely with a traditional-protocol certificate or another live ACME order for the same identifiers (Section 2.7.1) - multiple concurrent orders for one fqdns are allowed; a *conflicting* second `finalize` for the same fqdns while one is already `processing` is what actually gets rejected, with `orderConflict` (Section 2.7.3). |
+| `new-order` | `POST` | Create a new order for one or more DNS identifiers. Rejected outright if any identifier fails basic syntactic validation (RFC 1035/1123 label syntax, length limits, a single leftmost wildcard, IDNA-encoded Unicode domains, no IP-address literals - `Manual.MD`'s Section 11.5). If the same account already has an open, never-finalized and unexpired order for the same fqdns, that order is returned (`201`, same `Location`) instead of a new one being created - ACME clients start every run with `new-order`, so retries don't pile up orders. Coexists freely with a traditional-protocol certificate or another account's live ACME order for the same identifiers (Section 2.7.1) - multiple concurrent orders for one fqdns are allowed; a *conflicting* second `finalize` for the same fqdns while one is already `processing` is what actually gets rejected, with `orderConflict` (Section 2.7.3). An RFC 9773 `replaces` CertID is checked: a certificate of another account (`403 unauthorized`), one sharing no identifier with the order (`400 malformed`) or one already named by another order that is processing, or valid and downloaded (`409 alreadyReplaced`; a replacement that ended `invalid` or was never downloaded doesn't count) is rejected; a CertID this server didn't issue is ignored. |
 | `order/<id>` | `POST` (POST-as-GET) | Poll an order's status. |
-| `order/<id>/finalize` | `POST` | Submit the CSR once the order is externally approved (below) - this is the moment the order transitions to `processing` and becomes visible to `crtrequest.py`. |
+| `order/<id>/finalize` | `POST` | Submit the CSR once the order is externally approved (below) - this is the moment the order transitions to `processing` and becomes visible to `crtrequest.py`. Unless `acme_trigger_crtrequest_on_finalize` is `false` (default `true`), it also rewrites `<data_dir>/crtrequest.trigger`, which starts an immediate pass via `sslcrtsrv-crtrequest.path` (`Manual.MD`'s Sections 5.1/9.10). A repeated `finalize` of an already `processing`/`valid` order with the same CSR key as the accepted one returns the order's current state (`200`) instead of `403 orderNotReady`, so a client that gave up polling and resumes its stored order can still download the certificate; any other key gets the `403`. A new finalize is refused with `429 rateLimited` (`Retry-After: 3600`, admin notified) while the account has `acme_undownloaded_limit` (default 2) certificates for the same fqdns, issued within `acme_undownloaded_window_days` (default 7), that were never downloaded (`count_undownloaded_acme_certificates()`). |
 | `authz/<order>/<n>`, `chall/<order>/<n>` | `POST` (POST-as-GET) | Authorization and challenge objects (Section 2.7.4 explains why these describe admin approval, not a real DNS-01/HTTP-01 exchange). |
-| `cert/<order>` | `POST` (POST-as-GET) | Download the issued certificate + intermediate chain. |
+| `cert/<order>` | `POST` (POST-as-GET) | Download the issued certificate + intermediate chain. The first download sets `acme_certificates.downloaded_at`. |
 | `intermediate` | `GET` | Unauthenticated, always-fetchable download of the most recently issued intermediate certificate - the `rel="up"` target every `cert/<order>` response links to. |
+| `renewal-info/<CertID>` | `GET`/`HEAD` | RFC 9773 ACME Renewal Information, unauthenticated: the suggested renewal window for a certificate issued here (`404` for any other), with `Retry-After: 21600`. Since every certificate is relayed from the upstream CA, the window is the upstream CA's own one for that certificate, fetched by `crtrequest.py` (Section 2.4.5) into `acme_certificates`; until it has one, two thirds to three quarters of the certificate's lifetime. Advertised as `renewalInfo` in `directory`. |
 
 **"Admin approval" replaces DNS-01/HTTP-01 challenge validation entirely.** There is no real challenge exchange: an order only becomes eligible for `finalize` once an admin runs `cltmanager.py assign` (Section 2.4.2 / `Manual.MD`'s Section 9.2) for that account/FQDNs pair - exactly the same admin action the traditional protocol already uses to approve a request. The authorization/challenge objects returned to the ACME client are schema-correct (RFC 8555 shape, a `status`, a non-empty `challenges` array) but describe this out-of-band approval, not a real DNS or HTTP validation - see Section 2.7.4 for why, and the one open real-world risk this carries.
 
@@ -755,6 +776,10 @@ erDiagram
         datetime permission_valid_until
         datetime last_download_at
         datetime last_download_validity_end_date
+        string csr_pem
+        bool csr_reissue_pending
+        string cert_pem
+        datetime cert_validity_end_date
     }
 
     certificates {
@@ -767,6 +792,7 @@ erDiagram
         datetime last_update
         string acme_provider
         bool is_staging
+        datetime next_renewal_at
     }
 
     used_nonces {
@@ -807,6 +833,9 @@ erDiagram
 | `acme_provider` | String | Defaults to the server's configured default; `manual` permanently excludes it from `crtrequest.py` (Section 2.4.3). |
 | `is_staging` | Boolean | Corrected against the certificate's actual issuer field, not just trusted from whatever was requested (Section 2.4.5). |
 | `key_fingerprint` | String, nullable, indexed | Public-key fingerprint of whichever key this row's `public_key` certificate was issued for - populated for both traditionally-issued and ACME-issued (Section 2.7.3) certificates once one exists; `NULL` for a not-yet-issued placeholder. |
+| `next_renewal_at` | DateTime, nullable | When `crtrequest.py` renews this certificate (ARI/`acme.sh` time, Section 2.4.5). `NULL`: no time known, the 14-day rule alone applies. Cleared whenever the certificate is replaced. |
+| `ari_window_start` / `ari_window_end` | DateTime, nullable | The CA's last suggested renewal window, as fetched by `crtrequest.py`. |
+| `ari_next_check_at` | DateTime, nullable | When `crtrequest.py` next asks the CA's `renewalInfo` endpoint. |
 
 ### 3.3. client_certificate_relations
 
@@ -820,6 +849,16 @@ The many-to-many link between clients and certificates - composite primary key `
 | `permission_valid_until` | DateTime | Optional automatic expiry for this specific FQDNs grant, independent of the certificate's own `validity_end_date`. `NULL` (the default) means the permission never expires on its own. Enforced live at access time by `common/database.py`'s `permission_is_active()` - every access check treats a permission whose `permission_valid_until` has passed exactly like one with `status=0`, without needing a background job to flip `status` itself. Set via `cltmanager.py assign --valid-until`/`set_expiry` or the equivalent `admintui` fields (Section 2.4.2, `Manual.MD`'s Section 6.4). |
 | `last_download_at` | DateTime, nullable | When this client last successfully retrieved this certificate (Section 2.4.4's download-tracking note). `NULL` means never. |
 | `last_download_validity_end_date` | DateTime, nullable | Snapshot of `certificates.validity_end_date` *at the moment of that download* - not the live value, which a later renewal overwrites in place. Compared against the current live value by `scs-crtmanager warn-stale-downloads` (`Manual.MD`'s Section 6.3) to flag a client still running a since-superseded copy. `NULL` iff `last_download_at` is `NULL`. |
+| `csr_pem` | Text, nullable | CSR mode (Section 2.4.6): the client's current CSR, PEM. A relation is in CSR mode when this is set. |
+| `csr_key_fingerprint` | String, nullable | SHA-256 of the CSR's DER SubjectPublicKeyInfo, hex. |
+| `csr_updated_at` | DateTime, nullable | When the CSR was last set. |
+| `csr_reissue_pending` | Boolean, not null, default false | Set when a CSR with a new key replaces one that already has a certificate and the request asks for `reissue: now`; cleared by the next successful issuance. |
+| `cert_pem` / `cert_intermediates` | Text, nullable | This client's own certificate and chain (CSR mode only). |
+| `cert_validity_end_date` / `cert_issued_at` | DateTime, nullable | Validity end and issuance time of `cert_pem`. |
+| `cert_key_fingerprint` | String, nullable | Public-key fingerprint of `cert_pem`; always equals `csr_key_fingerprint` when stored. |
+| `cert_is_staging` | Boolean, nullable | Whether `cert_pem` came from a staging CA. |
+| `last_issuance_attempt_at` / `last_issuance_error` | DateTime / Text, nullable | Last failed CSR-mode issuance; cleared on success. Drives the one-hour retry delay. |
+| `cert_next_renewal_at`, `cert_ari_window_start`, `cert_ari_window_end`, `cert_ari_next_check_at` | DateTime, nullable | Renewal timing of `cert_pem` - same meaning as the matching `certificates` columns (Section 3.2). |
 
 ### 3.4. used_nonces
 
@@ -897,6 +936,7 @@ erDiagram
         datetime last_issuance_attempt_at
         text last_issuance_error
         datetime next_issuance_attempt_at
+        string replaces
     }
 
     acme_certificates {
@@ -907,6 +947,10 @@ erDiagram
         string key_fingerprint
         datetime validity_end_date
         datetime created_at
+        string ari_cert_id
+        datetime ari_window_start
+        datetime ari_window_end
+        datetime downloaded_at
     }
 
     acme_processing_locks {
@@ -932,9 +976,13 @@ erDiagram
 | | `created_at` / `expires_at` | `expires_at` (`acme_order_ttl_days` after creation, `Manual.MD`'s Section 5.1) is what the cleanup pass (`Manual.MD`'s Section 4.6 point 4) checks. |
 | | `finalized_at` | Set the moment `finalize` succeeds - the authoritative "has this order been finalized" marker `authorization_status()`/`challenge_status()` (Section 2.7.2) key off, deliberately never inferred from `status` alone, since `status` also changes for reasons unrelated to finalization (expiry, issuance failure). |
 | | `issuance_attempts`, `last_issuance_attempt_at`, `last_issuance_error`, `next_issuance_attempt_at` | `crtrequest.py`'s retry bookkeeping (`Manual.MD`'s Section 6.3/9.10) - capped exponential backoff between attempts, up to `acme_max_issuance_attempts` before the order is invalidated. |
+| | `replaces` | RFC 9773 CertID from `new-order`'s `replaces` - the certificate this order renews (Section 2.7.2). `NULL` if not sent or not issued here. |
 | **`acme_certificates`** | `id` | Primary key. |
 | | `order_id` | FK -> `acme_orders.id`, **unique** - exactly one certificate per order, ever (Section 2.7.3's immutability note). |
 | | `certificate_pem` / `intermediates` / `key_fingerprint` / `validity_end_date` | The issued certificate itself - a permanent, never-overwritten snapshot of what this specific order produced, independent of whatever the shared `certificates` row looks like later. |
+| | `ari_cert_id` | RFC 9773 CertID of the certificate (AKI key identifier + serial), looked up by `renewal-info/<CertID>` and `replaces`. |
+| | `ari_window_start` / `ari_window_end` / `ari_next_check_at` | The upstream CA's suggested renewal window for this certificate and when `crtrequest.py` asks it next (once a day; current, non-superseded certificates only). |
+| | `downloaded_at` | First download by the ACME client (`cert/<order>`); NULL = never fetched. Counted by the finalize limit (`acme_undownloaded_limit`), and an issued replacement with NULL here doesn't count for `alreadyReplaced` (Section 2.7.2). |
 | **`acme_processing_locks`** | `fqdns` | Primary key - at most one row per FQDNs set, ever, is the entire mechanism behind "at most one order per FQDNs set may be `processing` at a time" (Section 2.7.3). |
 | | `order_id` | Which order currently holds this FQDNs set's lock. Released (row deleted) scoped by **both** `fqdns` and `order_id` together, never `fqdns` alone - releasing by `fqdns` alone would risk deleting a *different*, newer order's lock during a race between an expiring order and a fresh one re-acquiring the same FQDNs set (`ACME_SERVER_DESIGN.md` §4.4.1's concurrency analysis; verified by `tests/test_acme_concurrency.py`, `Manual.MD`'s Section 9.10). |
 | | `locked_at` | When the lock was acquired - purely informational, not itself used for expiry (the order's own `expires_at` is). |

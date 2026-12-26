@@ -32,6 +32,7 @@ BuildArch:      noarch
 
 BuildRequires:  python3-devel
 BuildRequires:  python3-setuptools
+BuildRequires:  systemd-rpm-macros
 BuildRequires:  python3-rpm-macros
 
 %description
@@ -69,6 +70,7 @@ Requires:       python3-textual
 Requires:       python3-pytz
 Requires:       python3-rich
 Requires(pre):  shadow-utils
+%{?systemd_requires}
 %if 0%{?fedora} || 0%{?rhel} >= 9
 Recommends:     bind-utils
 Suggests:       python3-pymysql
@@ -140,6 +142,16 @@ install -Dm644 debian/sslcrtsrv-server.service \
     %{buildroot}%{_unitdir}/sslcrtsrv-server.service
 install -Dm644 debian/sslcrtsrv-server.sslcrtsrv-acme-server.service \
     %{buildroot}%{_unitdir}/sslcrtsrv-acme-server.service
+for unit in service path timer; do
+    install -Dm644 debian/sslcrtsrv-server.sslcrtsrv-crtrequest.$unit \
+        %{buildroot}%{_unitdir}/sslcrtsrv-crtrequest.$unit
+done
+
+# Directories owned by the package, with the same owners/modes
+# debian/sslcrtsrv-server.postinst sets (see there for the rationale).
+install -d %{buildroot}%{_sysconfdir}/sslcrtsrv
+install -d %{buildroot}/opt/sslcrtsrv/logs
+install -d %{buildroot}/opt/sslcrtsrv/certs
 
 %pre server
 # Dedicated system account the server processes run as (sslcrtsrv-server.service/
@@ -149,7 +161,53 @@ getent group sslcrtsrv >/dev/null || groupadd -r sslcrtsrv
 getent passwd sslcrtsrv >/dev/null || \
     useradd -r -g sslcrtsrv -d /opt/sslcrtsrv -s /sbin/nologin \
         -c "SSLCrtSrv server" sslcrtsrv
+# Issuer account crtrequest.py runs as (sslcrtsrv-crtrequest.service), member
+# of the sslcrtsrv group for the shared database/log directory.
+getent group sslcrtsrv-issuer >/dev/null || groupadd -r sslcrtsrv-issuer
+getent passwd sslcrtsrv-issuer >/dev/null || \
+    useradd -r -g sslcrtsrv-issuer -G sslcrtsrv -d /opt/sslcrtsrv/certs -s /sbin/nologin \
+        -c "SSLCrtSrv certificate issuer" sslcrtsrv-issuer
+usermod -a -G sslcrtsrv sslcrtsrv-issuer
 exit 0
+
+%post server
+# Existing files: same group/mode fixes and 1.0.0 -> 1.0.1 migration as
+# debian/sslcrtsrv-server.postinst (directories themselves come from %files).
+# Only root-owned entries, -h: never follow a symlink (see debian postinst).
+find /opt/sslcrtsrv/certs -xdev -user root -exec chown -h sslcrtsrv-issuer:sslcrtsrv-issuer {} +
+for f in /etc/sslcrtsrv/server_config.json /opt/sslcrtsrv/keysrv.db \
+         /opt/sslcrtsrv/keysrv.db-journal /opt/sslcrtsrv/keysrv.db-wal /opt/sslcrtsrv/keysrv.db-shm \
+         /opt/sslcrtsrv/crtrequest.lock /opt/sslcrtsrv/crtrequest.trigger; do
+    [ -f "$f" ] && chgrp sslcrtsrv "$f" && chmod 0660 "$f"
+done
+if [ -f /etc/sslcrtsrv/db_encryption_public.pem ]; then
+    chgrp sslcrtsrv /etc/sslcrtsrv/db_encryption_public.pem
+    chmod 0644 /etc/sslcrtsrv/db_encryption_public.pem
+fi
+if [ -f /etc/sslcrtsrv/db_encryption_private.pem ]; then
+    chown sslcrtsrv:sslcrtsrv /etc/sslcrtsrv/db_encryption_private.pem
+    chmod 0600 /etc/sslcrtsrv/db_encryption_private.pem
+fi
+for f in /opt/sslcrtsrv/logs/crtrequest.log*; do
+    [ -f "$f" ] && chown sslcrtsrv-issuer:sslcrtsrv "$f" && chmod 0660 "$f"
+done
+if [ -f /etc/sslcrtsrv/crtrequest_config.json ]; then
+    chown sslcrtsrv-issuer:sslcrtsrv-issuer /etc/sslcrtsrv/crtrequest_config.json
+    chmod 0600 /etc/sslcrtsrv/crtrequest_config.json
+    if grep -Eq '"ACME_SH_PATH"[[:space:]]*:[[:space:]]*"(/root|/home|~)' /etc/sslcrtsrv/crtrequest_config.json; then
+        echo "sslcrtsrv: ACME_SH_PATH points into a home directory, which sslcrtsrv-issuer" >&2
+        echo "sslcrtsrv: can't reach - move acme.sh to a system location (Manual.MD Section 4.5)." >&2
+    fi
+fi
+%systemd_post sslcrtsrv-server.service sslcrtsrv-acme-server.service sslcrtsrv-crtrequest.service sslcrtsrv-crtrequest.path sslcrtsrv-crtrequest.timer
+exit 0
+
+%preun server
+%systemd_preun sslcrtsrv-server.service sslcrtsrv-acme-server.service sslcrtsrv-crtrequest.service sslcrtsrv-crtrequest.path sslcrtsrv-crtrequest.timer
+
+%postun server
+%systemd_postun_with_restart sslcrtsrv-server.service sslcrtsrv-acme-server.service
+%systemd_postun sslcrtsrv-crtrequest.service sslcrtsrv-crtrequest.path sslcrtsrv-crtrequest.timer
 
 %files client
 %license LICENSE
@@ -162,10 +220,13 @@ exit 0
 %pycached %{python3_sitelib}/%{srcname}/client.py
 %pycached %{python3_sitelib}/%{srcname}/common/__init__.py
 %pycached %{python3_sitelib}/%{srcname}/common/auth_failure_tracker.py
+%pycached %{python3_sitelib}/%{srcname}/common/client_keystore.py
+%pycached %{python3_sitelib}/%{srcname}/common/service_check.py
 %pycached %{python3_sitelib}/%{srcname}/common/client_utils.py
 %pycached %{python3_sitelib}/%{srcname}/common/config_watcher.py
 %pycached %{python3_sitelib}/%{srcname}/common/constants.py
 %pycached %{python3_sitelib}/%{srcname}/common/crypto_utils.py
+%pycached %{python3_sitelib}/%{srcname}/common/csr_utils.py
 %pycached %{python3_sitelib}/%{srcname}/common/fingerprint_words.py
 %pycached %{python3_sitelib}/%{srcname}/common/fqdns_utils.py
 %pycached %{python3_sitelib}/%{srcname}/common/geoip_acl.py
@@ -190,6 +251,7 @@ exit 0
 %pycached %{python3_sitelib}/%{srcname}/common/db_crypto.py
 %pycached %{python3_sitelib}/%{srcname}/common/acme_jose.py
 %pycached %{python3_sitelib}/%{srcname}/common/acme_server_utils.py
+%pycached %{python3_sitelib}/%{srcname}/common/ari.py
 %{python3_sitelib}/%{srcname}/admintui/
 %{python3_sitelib}/%{srcname}/alembic/
 %pycached %{python3_sitelib}/%{srcname}/dbmigrate.py
@@ -209,6 +271,13 @@ exit 0
 %{_mandir}/man1/scs-acme-server.1*
 %{_unitdir}/sslcrtsrv-server.service
 %{_unitdir}/sslcrtsrv-acme-server.service
+%{_unitdir}/sslcrtsrv-crtrequest.service
+%{_unitdir}/sslcrtsrv-crtrequest.path
+%{_unitdir}/sslcrtsrv-crtrequest.timer
+%dir %attr(2750, sslcrtsrv, sslcrtsrv) %{_sysconfdir}/sslcrtsrv
+%dir %attr(2770, sslcrtsrv, sslcrtsrv) /opt/sslcrtsrv
+%dir %attr(2770, sslcrtsrv, sslcrtsrv) /opt/sslcrtsrv/logs
+%dir %attr(0700, sslcrtsrv-issuer, sslcrtsrv-issuer) /opt/sslcrtsrv/certs
 
 %changelog
 * Mon Oct 19 2026 Garry Glendown <sslcrtsrv@mlfwd.de> - 0.9.8-1

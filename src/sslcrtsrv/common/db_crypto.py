@@ -42,6 +42,13 @@ def generate_db_keypair(overwrite=False, private_key_path=DB_ENCRYPTION_PRIVATE_
         ensure_secure_dir(config_dir, mode=SHARED_DIR_MODE)
     private_key, public_key = generate_key_pair()
     save_keys(private_key, public_key, private_key_path, public_key_path)
+    if config_dir and os.geteuid() == 0:
+        # Run via sudo: hand both files to the config directory's owner (the
+        # sslcrtsrv service user in a packaged install), or the server could
+        # never read the private key it needs to decrypt.
+        dir_stat = os.stat(config_dir)
+        for path in (private_key_path, public_key_path):
+            os.chown(path, dir_stat.st_uid, dir_stat.st_gid)
 
 
 def is_encrypted(stored_value):

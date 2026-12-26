@@ -1,0 +1,14 @@
+[Unit]
+Description=SSLCrtSrv: run crtrequest right after an ACME finalize
+Documentation=https://github.com/GarryG/sslcrtsrv
+
+[Path]
+# scs-acme-server rewrites this file after each successful finalize when
+# acme_trigger_crtrequest_on_finalize is set. A trigger arriving while a pass
+# is running starts exactly one follow-up pass. If data_dir is relocated,
+# override this path with `systemctl edit sslcrtsrv-crtrequest.path`.
+PathModified=/opt/sslcrtsrv/crtrequest.trigger
+Unit=sslcrtsrv-crtrequest.service
+
+[Install]
+WantedBy=paths.target

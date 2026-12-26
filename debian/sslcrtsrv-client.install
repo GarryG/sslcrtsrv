@@ -21,10 +21,13 @@ usr/lib/python3/dist-packages/sslcrtsrv/PACKAGE_TYPE
 usr/lib/python3/dist-packages/sslcrtsrv/client.py
 usr/lib/python3/dist-packages/sslcrtsrv/common/__init__.py
 usr/lib/python3/dist-packages/sslcrtsrv/common/auth_failure_tracker.py
+usr/lib/python3/dist-packages/sslcrtsrv/common/client_keystore.py
+usr/lib/python3/dist-packages/sslcrtsrv/common/service_check.py
 usr/lib/python3/dist-packages/sslcrtsrv/common/client_utils.py
 usr/lib/python3/dist-packages/sslcrtsrv/common/config_watcher.py
 usr/lib/python3/dist-packages/sslcrtsrv/common/constants.py
 usr/lib/python3/dist-packages/sslcrtsrv/common/crypto_utils.py
+usr/lib/python3/dist-packages/sslcrtsrv/common/csr_utils.py
 usr/lib/python3/dist-packages/sslcrtsrv/common/fingerprint_words.py
 usr/lib/python3/dist-packages/sslcrtsrv/common/fqdns_utils.py
 usr/lib/python3/dist-packages/sslcrtsrv/common/geoip_acl.py

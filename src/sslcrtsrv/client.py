@@ -16,8 +16,20 @@ from .common.client_utils import (
     list_available_packages, detect_package_type
 )
 from .common.crypto_utils import generate_key_pair, save_keys, load_private_key, load_public_key
-from .common.constants import DATA_DIR, BASE_CONFIG_DIR, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT
+from .common.constants import (
+    DATA_DIR, BASE_CONFIG_DIR, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT,
+    CSR_REISSUE_NOW, CSR_REISSUE_AT_RENEWAL,
+)
 from .common.system_utils import get_fqdn, ensure_secure_dir, write_secure_json
+from .common.client_keystore import (
+    ClientKeyStore, KeyStoreError, DEFAULT_KEY_NAME, DEFAULT_KEY_LIFETIME_MONTHS,
+    MIN_KEY_LIFETIME_MONTHS, MAX_KEY_LIFETIME_MONTHS, validate_key_lifetime,
+)
+from .common.csr_utils import KEY_TYPES, DEFAULT_KEY_TYPE
+from .common.fqdns_utils import normalize_fqdns
+from .common.service_check import (
+    parse_target, default_sni, PRECHECK_FAILED, ROLLED_BACK, SERVICE_FAILED,
+)
 from . import __version__
 
 # rich is optional for the client (unlike the server side, which requires
@@ -38,6 +50,12 @@ except ImportError:
 # so wrapper scripts/cron jobs can tell "no update needed" apart from both.
 EXIT_CERTIFICATE_NOT_REPLACED = 10
 
+# Exit codes for `retrieve --service-check` (common/service_check.py): the
+# new certificate failed the service check and the previous files are back
+# in service (11), or the service doesn't work even after restoring them (12).
+EXIT_CERTIFICATE_ROLLED_BACK = 11
+EXIT_SERVICE_FAILED = 12
+
 # Event names _dispatch() may report via _Outcome.event, for
 # _run_dispatch_and_notify() to route through client_config.json's own
 # "notification_routing" (Manual.MD Section 10.3.1/5.2). Deliberately NOT
@@ -51,7 +69,7 @@ EXIT_CERTIFICATE_NOT_REPLACED = 10
 CLIENT_NOTIFICATION_EVENTS = (
     "client_registered", "client_certificate_requested",
     "client_certificate_retrieved", "client_update_downloaded",
-    "client_update_installed", "error",
+    "client_update_installed", "client_key_rotated", "error",
 )
 
 
@@ -345,6 +363,20 @@ def main():
     # Request command
     request_parser = subparsers.add_parser('request', help='Request certificates from server')
     request_parser.add_argument('domains', nargs='+', help='One or more FQDNs to request certificates for')
+    request_parser.add_argument('--csr', action='store_true',
+                                help='Client-held key: generate/keep the private key on this host and send '
+                                     'the server only a CSR (implied by --key-name/--key-type/--key-lifetime)')
+    request_parser.add_argument('--key-name', default=None, metavar='NAME',
+                                help=f"Local key to use with --csr (default: '{DEFAULT_KEY_NAME}', the key "
+                                     f"shared by all of this client's CSR-mode certificates)")
+    request_parser.add_argument('--key-type', default=None, choices=KEY_TYPES,
+                                help='Key type for a newly created key (default: csr_defaults.key_type '
+                                     f'in client_config.json, else {DEFAULT_KEY_TYPE})')
+    request_parser.add_argument('--key-lifetime', default=None, type=_key_lifetime_arg, metavar='MONTHS',
+                                help=f'Lifetime of the key in months ({MIN_KEY_LIFETIME_MONTHS}-'
+                                     f'{MAX_KEY_LIFETIME_MONTHS}; default: csr_defaults.key_lifetime_months in '
+                                     f'client_config.json, else {DEFAULT_KEY_LIFETIME_MONTHS}). After it, the '
+                                     f'client replaces the key at the next renewal')
     request_parser.add_argument('--config', default='/etc/sslcrtsrv/client_config.json', help='Configuration file path (default: /etc/sslcrtsrv/client_config.json)')
 
     # List certificates command
@@ -365,9 +397,34 @@ def main():
     retrieve_parser.add_argument('--intermediate', nargs='?', const='', help='File path to save the intermediate certificate')
     retrieve_parser.add_argument('--combined', nargs='?', const='', help='File path to save the certificate followed by the intermediate certificate in one file')
     retrieve_parser.add_argument('--exec', nargs='?', const='', help='Command to execute after retrieving certificates')
+    retrieve_parser.add_argument('--service-check', action='append', default=None, metavar='HOST:PORT[/PROTO]',
+                                 help='After --exec, check that the service at HOST:PORT serves the new '
+                                      'certificate; restore the previous files if not. PROTO is smtp, imap, pop3 '
+                                      'or ftp for STARTTLS. Repeatable')
+    retrieve_parser.add_argument('--service-timeout', type=float, default=60, metavar='SECONDS',
+                                 help='How long to wait for the service to serve the expected certificate '
+                                      '(default: 60)')
+    retrieve_parser.add_argument('--service-sni', default=None, metavar='NAME',
+                                 help='Server name sent for the service check (default: the first '
+                                      'non-wildcard name of the certificate)')
     retrieve_parser.add_argument('--config', default='/etc/sslcrtsrv/client_config.json', help='Configuration file path (default: /etc/sslcrtsrv/client_config.json)')
 
     # Check version command
+    rekey_parser = subparsers.add_parser(
+        'rekey', help='Replace a client-held key with a new one and send new CSRs for its certificates')
+    rekey_group = rekey_parser.add_mutually_exclusive_group()
+    rekey_group.add_argument('--key-name', default=None, metavar='NAME',
+                             help=f"Key to replace (default: '{DEFAULT_KEY_NAME}')")
+    rekey_group.add_argument('--all', action='store_true', help='Replace every local key')
+    rekey_parser.add_argument('--key-type', default=None, choices=KEY_TYPES,
+                              help='Type of the new key (default: the type of the key being replaced)')
+    rekey_parser.add_argument('--key-lifetime', default=None, type=_key_lifetime_arg, metavar='MONTHS',
+                              help='Lifetime of the new key in months (default: that of the key being replaced)')
+    rekey_parser.add_argument('--at-renewal', action='store_true',
+                              help='Use the new key from the next scheduled renewal on instead of '
+                                   'having the server reissue right away')
+    rekey_parser.add_argument('--config', default='/etc/sslcrtsrv/client_config.json', help='Configuration file path (default: /etc/sslcrtsrv/client_config.json)')
+
     checkversion_parser = subparsers.add_parser(
         'checkversion',
         help="Compare this client's version against the server's, exiting 1 if the server is newer")
@@ -416,6 +473,7 @@ class _Outcome:
     through."""
     def __init__(self):
         self.event = None
+        self.subject = None  # specific subject for a failure notification
 
 
 def _run_dispatch_and_notify(args, parser):
@@ -472,7 +530,7 @@ def _run_dispatch_and_notify(args, parser):
     if exit_code not in (0, EXIT_CERTIFICATE_NOT_REPLACED):
         from .common.notify_utils import notify_error
         notify_error(config, f"client_{args.command}_failed",
-                     f"[sslcrtsrv] client.py {args.command} failed",
+                     outcome.subject or f"[sslcrtsrv] client.py {args.command} failed",
                      f"client.py {args.command} exited with code {exit_code}.\n\n"
                      f"Output from this run:\n{buf.getvalue()}")
     elif outcome.event:
@@ -483,6 +541,99 @@ def _run_dispatch_and_notify(args, parser):
                      f"Output from this run:\n{buf.getvalue()}")
 
     sys.exit(exit_code)
+
+
+def _key_lifetime_arg(value):
+    try:
+        return validate_key_lifetime(value)
+    except KeyStoreError as e:
+        raise argparse.ArgumentTypeError(str(e))
+
+
+def _send_pending_csrs(keystore, client, reissue, names=None) -> int:
+    """Send a CSR for every certificate whose key changed since the server
+    last accepted one (ClientKeyStore.certificates_needing_csr()), limited
+    to key `names` if given. Returns the number of failures."""
+    failures = 0
+    for fqdns, name in keystore.certificates_needing_csr():
+        if names is not None and name not in names:
+            continue
+        fingerprint = keystore.key_info(name)["current"]
+        response = client.request_certificates(fqdns, csr_pem=keystore.build_csr(fqdns, name), reissue=reissue)
+        data = (response or {}).get("data", {})
+        if response and response.get("success") and data.get("key_mode") == "client":
+            keystore.record_certificate(fqdns, name, fingerprint)
+            if reissue == CSR_REISSUE_NOW:
+                print(f"  {fqdns}: new CSR sent - the server reissues on its next pass")
+            else:
+                print(f"  {fqdns}: new CSR sent - used at the next scheduled renewal")
+        else:
+            print(f"  {fqdns}: sending the new CSR failed: {data.get('message', 'no response')}")
+            failures += 1
+    return failures
+
+
+def _rotate_keys(config_path, config, client) -> None:
+    """Part of `retrieve`: replace every client-held key whose lifetime has
+    passed and send the pending CSRs (also ones a previous run could not
+    send). The server uses them at the next scheduled renewal. Problems are
+    reported but never change retrieve's exit code."""
+    if not config.get("csr_certificates"):
+        return
+    try:
+        keystore = ClientKeyStore(config_path, config)
+        for name in keystore.rotate_expired_keys():
+            info = keystore.key_info(name)
+            print(f"Key '{name}': lifetime of {info['lifetime_months']} months passed - new "
+                  f"{info['key_type']} key {info['current'][:16]}...")
+        if keystore.certificates_needing_csr():
+            if _send_pending_csrs(keystore, client, CSR_REISSUE_AT_RENEWAL):
+                print("Some new CSRs were not accepted; they are sent again on the next 'retrieve'.")
+    except (KeyStoreError, ValueError) as e:
+        print(f"Key rotation skipped: {e}")
+
+
+def _rekey(args, config, client, outcome) -> int:
+    """`rekey`: create a new key for one key name (or all), restarting its
+    lifetime, and send a new CSR for every certificate that uses it. The
+    server reissues on its next pass (with --at-renewal: at the next
+    scheduled renewal); `retrieve` then installs the new certificate with
+    the new key and removes the old key once no installed certificate uses
+    it. Returns the exit code."""
+    keystore = ClientKeyStore(args.config, config)
+    names = keystore.key_names() if args.all else [args.key_name or DEFAULT_KEY_NAME]
+    if not names or (not args.all and keystore.key_info(names[0]) is None):
+        print("Error: no such local key" + ("" if args.all else f" '{names[0]}'") +
+              " - keys are created by 'request --csr'")
+        client.close_connection()
+        return 1
+
+    reissue = CSR_REISSUE_AT_RENEWAL if args.at_renewal else CSR_REISSUE_NOW
+    failures = 0
+    for name in names:
+        try:
+            fingerprint = keystore.create_key(name, args.key_type, args.key_lifetime)
+        except (KeyStoreError, ValueError) as e:
+            print(f"Error creating a new key '{name}': {e}")
+            failures += 1
+            continue
+        info = keystore.key_info(name)
+        print(f"Key '{name}': new {info['key_type']} key {fingerprint[:16]}..., lifetime "
+              f"{info['lifetime_months']} months (until {keystore.key_expires_at(name):%Y-%m-%d})")
+        failures += _send_pending_csrs(keystore, client, reissue, names=[name])
+
+    client.close_connection()
+    if failures:
+        print("Some new CSRs were not accepted; the old keys stay in place for those certificates. "
+              "Run 'rekey' again once the cause is fixed.")
+        return 1
+    outcome.event = "client_key_rotated"
+    if args.at_renewal:
+        print("The new keys are used from each certificate's next scheduled renewal on; "
+              "'retrieve' installs the certificates then.")
+    else:
+        print("Run 'retrieve' once the new certificates are issued to install them.")
+    return 0
 
 
 def _dispatch(args, parser, outcome):
@@ -678,9 +829,11 @@ def _dispatch(args, parser, outcome):
                             if valid_to and ' ' in valid_to:
                                 valid_to = valid_to.split(' ')[0]
 
-                            rows.append((name, valid_from, valid_to))
+                            key_holder = "client" if cert.get('key_mode') == 'client' else "server"
+                            rows.append((name, valid_from or 'N/A', valid_to or 'N/A', key_holder))
                         _print_table("Server Certificates",
-                                     [("Name", "cyan"), ("Valid From", "magenta"), ("Valid To", "green")],
+                                     [("Name", "cyan"), ("Valid From", "magenta"), ("Valid To", "green"),
+                                      ("Key", "yellow")],
                                      rows)
                 else:
                     print("Error: Invalid response format from server")
@@ -714,7 +867,29 @@ def _dispatch(args, parser, outcome):
             # Process FQDNs and request certificates from server
             # Join the list of domains into a comma-delimited string
             domains_string = ','.join(args.domains)
-            response = client.request_certificates(domains_string)
+            csr_mode = (args.csr or args.key_name is not None or args.key_type is not None
+                        or args.key_lifetime is not None)
+            csr_pem = None
+            key_name = None
+            keystore = None
+            if csr_mode:
+                # Client-held key: the key is created/kept here, only the CSR is sent.
+                keystore = ClientKeyStore(args.config, config)
+                key_name = args.key_name or DEFAULT_KEY_NAME
+                try:
+                    keystore.ensure_key(key_name, args.key_type, args.key_lifetime)
+                    csr_pem = keystore.build_csr(normalize_fqdns(domains_string), key_name)
+                except (KeyStoreError, ValueError) as e:
+                    print(f"Error: {e}")
+                    client.close_connection()
+                    sys.exit(1)
+            response = client.request_certificates(domains_string, csr_pem=csr_pem)
+            if csr_mode and response and response.get("success") \
+                    and response.get("data", {}).get("key_mode") != "client":
+                print("Error: the server ignored the CSR - it does not support client-held keys "
+                      "(upgrade the server). Nothing was recorded locally.")
+                client.close_connection()
+                sys.exit(1)
             success = False
             if response:
                 # Display human-readable response instead of raw JSON
@@ -732,6 +907,11 @@ def _dispatch(args, parser, outcome):
                     domains = response.get("data", {}).get("domains", domains_string)
                     print(f"{message}")
                     print(f"Domains: {domains}")
+                    if csr_mode:
+                        keystore.record_certificate(normalize_fqdns(domains_string), key_name,
+                                                    keystore.key_info(key_name)["current"])
+                        print(f"Private key: held by this client (key '{key_name}' in {keystore.key_dir}, "
+                              f"replaced after {keystore.key_expires_at(key_name):%Y-%m-%d})")
                 else:
                     print("Certificate request failed!")
                     message = response.get("data", {}).get("message", "Unknown error")
@@ -742,6 +922,10 @@ def _dispatch(args, parser, outcome):
             client.close_connection()
             sys.exit(0 if success else 1)
         
+        # Handle the rekey command
+        if args.command == 'rekey':
+            sys.exit(_rekey(args, config, client, outcome))
+
         # Handle the info command
         if args.command == 'info':
             # Get certificate information from server
@@ -758,6 +942,8 @@ def _dispatch(args, parser, outcome):
                         ("Valid To", cert_info.get('validity_end_date', 'N/A')),
                         ("Format", cert_info.get('format', 'N/A')),
                         ("Certifier", cert_info.get('certifier', 'N/A')),
+                        ("Private Key", "held by this client" if cert_info.get('key_mode') == 'client'
+                                        else "held by the server"),
                         ("Key Present", str(cert_info.get('key_present', 'N/A'))),
                         ("Intermediate Present", str(cert_info.get('intermediate_present', 'N/A'))),
                         ("Certificate Present", str(cert_info.get('cert_present', 'N/A'))),
@@ -799,18 +985,59 @@ def _dispatch(args, parser, outcome):
             if args.combined:
                 combined_path = args.combined
 
+            service_checks = None
+            service_sni = args.service_sni
+            if args.service_check:
+                if not command_to_execute:
+                    parser.error("--service-check needs --exec to restart the service")
+                if not (key_path or cert_path or intermediate_path or combined_path):
+                    parser.error("--service-check needs a destination file (--cert, --combined, --all or --key)")
+                if args.service_timeout <= 0:
+                    parser.error("--service-timeout must be positive")
+                try:
+                    service_checks = [parse_target(value) for value in args.service_check]
+                except ValueError as e:
+                    parser.error(str(e))
+                service_sni = service_sni or default_sni(normalize_fqdns(fqdns_string))
+                if not service_sni:
+                    parser.error("--service-sni is required when every name of the certificate is a wildcard")
+
+            # Client-held keys whose lifetime has passed are replaced here,
+            # since retrieve is what runs from cron.
+            _rotate_keys(args.config, config, client)
+
             response = client.retrieve_certificate(
                 fqdns_string,
                 key_path=key_path,
                 cert_path=cert_path,
                 intermediate_path=intermediate_path,
                 combined_path=combined_path,
-                exec=command_to_execute
+                exec=command_to_execute,
+                keystore=ClientKeyStore(args.config, config),
+                service_checks=service_checks,
+                service_sni=service_sni,
+                service_timeout=args.service_timeout,
             )
 
             success = False
             if response:
-                if response.get("success"):
+                check_status = response.get("data", {}).get("service_check")
+                if response.get("success") and check_status in (ROLLED_BACK, SERVICE_FAILED):
+                    targets = ", ".join(str(t) for t in service_checks)
+                    client.close_connection()
+                    if check_status == ROLLED_BACK:
+                        outcome.subject = (f"[sslcrtsrv] new certificate for {fqdns_string} failed the service "
+                                           f"check - previous certificate restored")
+                        print(f"Certificate NOT installed: {targets} did not serve the new certificate; "
+                              f"the previous certificate is in service again.")
+                        sys.exit(EXIT_CERTIFICATE_ROLLED_BACK)
+                    outcome.subject = (f"[sslcrtsrv] service at {targets} not working, also after restoring "
+                                       f"the previous certificate")
+                    print(f"Service check FAILED: {targets} does not work, also after restoring the previous files.")
+                    sys.exit(EXIT_SERVICE_FAILED)
+                if response.get("success") and check_status == PRECHECK_FAILED:
+                    print("Certificate retrieval failed: the service check before installing failed.")
+                elif response.get("success"):
                     success = True
                     if response.get("data", {}).get("certificate_replaced") is False:
                         print("Certificate not replaced: the existing certificate is still valid "

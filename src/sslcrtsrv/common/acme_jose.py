@@ -38,12 +38,17 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 
 
-class InvalidCsr(Exception):
-    """Raised by parse_and_validate_csr() on a malformed CSR or one whose
-    own self-signature doesn't verify - callers (acme_server_utils.py's
-    finalize handler) catch this to produce a 400 malformed response
-    (ACME_SERVER_DESIGN.md §5.10)."""
-    pass
+# CSR helpers live in csr_utils.py (josepy-free, shared with the native
+# protocol's CSR mode and crtrequest.py); re-exported here so the ACME
+# server's callers keep using acme_jose.* unchanged.
+from .csr_utils import (  # noqa: E402,F401
+    InvalidCsr,
+    parse_and_validate_csr,
+    extract_csr_san_dns_names,
+    _public_key_der,
+    csr_public_key_fingerprint,
+    certificate_public_key_fingerprint,
+)
 
 
 # RFC 8555 doesn't mandate a specific alg set. This matches what real-world
@@ -170,54 +175,7 @@ def verify_eab_jws(eab_jws_dict, expected_url, account_jwk, hmac_key_bytes):
         return False
 
 
-# --- CSR (josepy has no support for this at all) ----------------------------
-
-def parse_and_validate_csr(csr_der: bytes):
-    """Parse a DER-encoded CSR and verify its own self-signature. Raises
-    InvalidCsr on any parse/signature failure."""
-    try:
-        csr = x509.load_der_x509_csr(csr_der)
-    except Exception as e:
-        raise InvalidCsr(f"could not parse CSR: {e}") from e
-    if not csr.is_signature_valid:
-        raise InvalidCsr("CSR self-signature is invalid")
-    return csr
-
-
-def extract_csr_san_dns_names(csr):
-    """DNS SAN entries only, canonicalized (lowercased) - never falls back
-    to commonName, matching real CA practice (§5.10: Boulder requires every
-    requested domain in SAN and rejects a CN entry not also present there).
-    Returns an empty list if the CSR has no SAN extension at all."""
-    try:
-        san_ext = csr.extensions.get_extension_for_class(x509.SubjectAlternativeName)
-    except x509.ExtensionNotFound:
-        return []
-    return [name.lower() for name in san_ext.value.get_values_for_type(x509.DNSName)]
-
-
-def _public_key_der(public_key):
-    return public_key.public_bytes(
-        encoding=serialization.Encoding.DER,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo,
-    )
-
-
-def csr_public_key_fingerprint(csr):
-    """SHA-256 hex digest of the CSR's public key (SubjectPublicKeyInfo, DER-
-    encoded) - the same fingerprint convention as Certificate.key_fingerprint/
-    AcmeCertificate.key_fingerprint (§4.2/§4.3.1)."""
-    return hashlib.sha256(_public_key_der(csr.public_key())).hexdigest()
-
-
-def certificate_public_key_fingerprint(cert_pem: str):
-    """Same fingerprint convention as csr_public_key_fingerprint(), for an
-    issued certificate's PEM - used by crtrequest.py's CSR-relay path to
-    populate Certificate.key_fingerprint/AcmeCertificate.key_fingerprint
-    after a successful `acme.sh --signcsr` run."""
-    cert = x509.load_pem_x509_certificate(cert_pem.encode('utf-8'))
-    return hashlib.sha256(_public_key_der(cert.public_key())).hexdigest()
-
+# --- CSR ------------------------------------------------------------------
 
 def csr_public_key_matches_jwk(csr, jwk):
     """True if the CSR's public key is identical to the account JWK's own

@@ -35,7 +35,7 @@ class RequestsView(Vertical):
         yield Label("Certificate requests awaiting issuance", classes="section-title")
         table = DataTable(id="requests-table")
         table.cursor_type = "row"
-        table.add_columns("Client ID", "FQDNs", "Status", "Valid Until")
+        table.add_columns("Client ID", "FQDNs", "Status", "Valid Until", "Key")
         yield table
         yield Static("", id="requests-empty", classes="empty-state")
 
@@ -59,7 +59,8 @@ class RequestsView(Vertical):
         empty.update("No requested certificates found." if not rows else "")
 
         for row in rows:
-            table.add_row(row['client_id'], row['fqdns'], row['status_text'], row['valid_until'], key=row['fqdns'])
+            table.add_row(row['client_id'], row['fqdns'], row['status_text'], row['valid_until'],
+                          row.get('key_mode', 'server'), key=row['fqdns'])
 
         restore_row_cursor(table, previous_key)
 

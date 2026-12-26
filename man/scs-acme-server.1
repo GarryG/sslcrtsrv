@@ -1,4 +1,4 @@
-.TH SCS-ACME-SERVER 1 "December 2026" "sslcrtsrv 1.0.0" "SSLCrtSrv Manual"
+.TH SCS-ACME-SERVER 1 "December 2026" "sslcrtsrv 1.0.2" "SSLCrtSrv Manual"
 .SH NAME
 scs-acme-server \- RFC 8555 ACME protocol server for SSLCrtSrv
 .SH SYNOPSIS
@@ -38,11 +38,32 @@ and refuses to start without it. See
 .I docs/TECHNICAL_REFERENCE.md
 (Section 2.7) for the protocol design.
 .PP
+It also offers ACME Renewal Information (RFC 9773): the directory advertises
+.BR renewalInfo ,
+and clients that support it are told when to renew each certificate \(em the
+upstream CA's own suggested window, which
+.BR scs-crtrequest (1)
+fetches once a day. A renewal order's
+.B replaces
+field is checked and recorded.
+.PP
 Certificate issuance for orders placed through this server is still carried
 out by
 .BR scs-crtrequest (1),
-which must be run (e.g. from cron) exactly as it already is for the native
-protocol \(em no separate cron job is needed for ACME orders.
+which must be scheduled (its systemd timer or cron) exactly as for the native
+protocol \(em no separate job is needed for ACME orders.
+.PP
+Unless
+.B acme_trigger_crtrequest_on_finalize
+is false in
+.IR server_config.json ,
+each successful finalize also rewrites
+.IR <data_dir>/crtrequest.trigger ;
+with the
+.B sslcrtsrv\-crtrequest.path
+systemd unit enabled, that starts an
+.BR scs-crtrequest (1)
+pass right away instead of at the next scheduled one.
 .SH OPTIONS
 .TP
 .BI "\-\-config " PATH
@@ -98,6 +119,31 @@ is never consulted, regardless of what a client sends. Default
 .IR unset ,
 meaning IP-pinning (if any account has it configured) always checks the
 direct TCP peer address only.
+.TP
+.B acme_trigger_crtrequest_on_finalize
+Rewrite
+.I <data_dir>/crtrequest.trigger
+after each successful finalize, so the
+.B sslcrtsrv\-crtrequest.path
+unit starts an issuance pass immediately. Default
+.IR true .
+.TP
+.B acme_finalize_retry_after_seconds
+Retry-After sent while an order is processing. Default
+.IR 15 .
+.TP
+.B acme_undownloaded_limit
+Refuse finalize (429 rateLimited, admin notified) once the account has this
+many certificates for the same names, issued within
+.BR acme_undownloaded_window_days ,
+that it never downloaded. 0 turns the check off. Default
+.IR 2 .
+.TP
+.B acme_undownloaded_window_days
+The window counted by
+.BR acme_undownloaded_limit .
+Default
+.IR 7 .
 .SH FILES
 .I /etc/sslcrtsrv/server_config.json
 \(em default configuration file, shared with

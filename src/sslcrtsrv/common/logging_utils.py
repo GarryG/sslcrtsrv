@@ -14,7 +14,7 @@ import os
 import socket
 import sys
 
-from .constants import DEFAULT_LOG_DIR, DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_BACKUP_COUNT, SHARED_DIR_MODE
+from .constants import DEFAULT_LOG_DIR, DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_BACKUP_COUNT, SHARED_DATA_DIR_MODE
 from .system_utils import ensure_secure_dir
 
 DEFAULT_SYSLOG_PORT = 514
@@ -105,7 +105,7 @@ def setup_tool_logging(config: dict, tool_name: str, console: bool = True,
     log_dir = config.get("log_dir", DEFAULT_LOG_DIR)
     if log_dir:
         try:
-            ensure_secure_dir(log_dir, mode=SHARED_DIR_MODE)
+            ensure_secure_dir(log_dir, mode=SHARED_DATA_DIR_MODE)
             log_path = os.path.join(log_dir, f"{tool_name}.log")
             max_bytes = config.get("log_max_bytes") or DEFAULT_LOG_MAX_BYTES
             backup_count = config.get("log_backup_count")

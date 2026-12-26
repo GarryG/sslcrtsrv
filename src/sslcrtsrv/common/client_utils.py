@@ -26,7 +26,7 @@ from .message_utils import (
     create_register_message, create_listcerts_message,
     create_request_message, create_response_message, is_valid_message
 )
-from .system_utils import write_secure_json, write_secure_text
+from .system_utils import write_secure_json
 from .fqdns_utils import normalize_fqdns
 
 
@@ -58,6 +58,29 @@ def _existing_certificate_is_current(cert_path: str, new_cert_pem: str) -> bool:
     new_end = new_cert.not_valid_after_utc if hasattr(new_cert, 'not_valid_after_utc') \
         else new_cert.not_valid_after
     return existing_end >= new_end
+
+
+def _destination_files(cert_data: dict, key_path=None, cert_path=None, intermediate_path=None,
+                       combined_path=None) -> list:
+    """[(path, content, is_key)] for every requested destination whose data
+    the server sent. The combined file is the certificate followed by the
+    intermediate (still written without an intermediate) - the "fullchain"
+    order most servers/tools expect."""
+    files = []
+    if key_path and cert_data.get("key"):
+        files.append((key_path, cert_data["key"], True))
+    if cert_path and cert_data.get("cert"):
+        files.append((cert_path, cert_data["cert"], False))
+    if intermediate_path and cert_data.get("intermediate"):
+        files.append((intermediate_path, cert_data["intermediate"], False))
+    if combined_path and cert_data.get("cert"):
+        combined = cert_data["cert"]
+        if cert_data.get("intermediate"):
+            if not combined.endswith("\n"):
+                combined += "\n"
+            combined += cert_data["intermediate"]
+        files.append((combined_path, combined, False))
+    return files
 
 
 def _version_tuple(version_str: str):
@@ -458,8 +481,14 @@ class Client:
             print(f"Error listing certificates: {e}")
             return None
     
-    def request_certificates(self, fqdn_string: str) -> Optional[Dict[str, Any]]:
-        """Request certificates for the specified FQDNs from the server"""
+    def request_certificates(self, fqdn_string: str, csr_pem: str = None,
+                             reissue: str = None) -> Optional[Dict[str, Any]]:
+        """Request certificates for the specified FQDNs from the server.
+        With csr_pem, the request is in client-held-key (CSR) mode: the
+        server stores the CSR and issues from it, never generating a key.
+        reissue ("now"/"at_renewal", CSR mode only) says when a CSR with a
+        new key replaces an existing certificate; the server defaults to
+        "now"."""
         if not self.socket:
             return None
         if not self._require_secure_channel():
@@ -472,10 +501,15 @@ class Client:
             processed_fqdns = normalize_fqdns(fqdn_string)
 
             # Create request message with the processed FQDNs
-            request_msg = create_request_message("certificates", {
+            request_data = {
                 "client_id": self.client_id,
                 "domains": processed_fqdns
-            })
+            }
+            if csr_pem:
+                request_data["csr"] = csr_pem
+                if reissue:
+                    request_data["reissue"] = reissue
+            request_msg = create_request_message("certificates", request_data)
             
             # Send message
             success = send_secure_message(
@@ -579,8 +613,21 @@ class Client:
     
     def retrieve_certificate(self, fqdns: str, key_path: str = None,
                            cert_path: str = None, intermediate_path: str = None,
-                           combined_path: str = None, exec: str = None) -> Optional[Dict[str, Any]]:
-        """Retrieve certificate from the server"""
+                           combined_path: str = None, exec: str = None,
+                           keystore=None, service_checks=None, service_sni: str = None,
+                           service_timeout: float = 60) -> Optional[Dict[str, Any]]:
+        """Retrieve certificate from the server.
+
+        For a certificate in client-held-key (CSR) mode the server sends no
+        key; the matching local key is taken from `keystore`
+        (common/client_keystore.py's ClientKeyStore), and the certificate is
+        refused if no local key matches it.
+
+        With service_checks (common/service_check.py Targets; needs exec),
+        the files are installed through install_with_service_check(): the
+        reply's data then carries "service_check" (installed,
+        precheck_failed, rolled_back or service_failed), and
+        certificate_replaced is True only for installed."""
         if not self.socket:
             return None
         if not self._require_secure_channel():
@@ -616,6 +663,34 @@ class Client:
                     if response.get("success"):
                         # Handle saving files if paths are provided
                         cert_data = response.get("data", {})
+                        normalized_fqdns = normalize_fqdns(fqdns)
+
+                        # Client-held-key (CSR) mode: no key in the response -
+                        # use the local key that matches this certificate.
+                        csr_mode_fingerprint = None
+                        if cert_data.get("key_mode") == "client":
+                            if keystore is None:
+                                print("The server holds no key for this certificate (client-held key), "
+                                      "but no local key store is available")
+                                return None
+                            if not cert_data.get("cert"):
+                                print("The server sent no certificate")
+                                return None
+                            from .csr_utils import certificate_public_key_fingerprint
+                            try:
+                                csr_mode_fingerprint = certificate_public_key_fingerprint(cert_data["cert"])
+                            except Exception as e:
+                                print(f"Refusing to write retrieved certificate files: "
+                                      f"certificate is not valid PEM/X.509 data: {e}")
+                                return None
+                            local_key = keystore.find_key_pem(csr_mode_fingerprint,
+                                                              keystore.key_name_for(normalized_fqdns))
+                            if local_key is None:
+                                print(f"Refusing to write retrieved certificate files: no local key in "
+                                      f"{keystore.key_dir} matches the certificate's key "
+                                      f"({csr_mode_fingerprint[:16]}...)")
+                                return None
+                            cert_data["key"] = local_key
 
                         # If a certificate destination was requested and it
                         # already holds a valid certificate that's as new or
@@ -642,6 +717,8 @@ class Client:
                             print(f"Existing certificate at {comparison_path} is already valid and "
                                   f"not older than the retrieved one - not overwriting.")
                             cert_data['certificate_replaced'] = False
+                            if csr_mode_fingerprint is not None:
+                                cert_data.pop("key", None)  # the local key - not part of the reply
                             return response
 
                         # Validate the retrieved bundle before writing anything -
@@ -655,63 +732,36 @@ class Client:
                             print(f"Refusing to write retrieved certificate files: {bundle_error}")
                             return None
 
-                        # Save key if path provided
-                        if key_path and cert_data.get("key"):
-                            try:
-                                write_secure_text(key_path, cert_data["key"])
-                            except Exception as e:
-                                print(f"Error saving key to {key_path}: {e}")
-                                return None
-                        
-                        # Save cert if path provided
-                        if cert_path and cert_data.get("cert"):
-                            try:
-                                with open(cert_path, 'w') as f:
-                                    f.write(cert_data["cert"])
-                            except Exception as e:
-                                print(f"Error saving cert to {cert_path}: {e}")
-                                return None
-                        
-                        # Save intermediate if path provided
-                        if intermediate_path and cert_data.get("intermediate"):
-                            try:
-                                with open(intermediate_path, 'w') as f:
-                                    f.write(cert_data["intermediate"])
-                            except Exception as e:
-                                print(f"Error saving intermediate to {intermediate_path}: {e}")
-                                return None
+                        from .service_check import install_with_service_check, run_exec, write_files, INSTALLED
+                        files = _destination_files(cert_data, key_path, cert_path, intermediate_path, combined_path)
 
-                        # Save combined cert+intermediate file if path provided. The
-                        # intermediate is appended after the certificate (still written
-                        # on its own even without an intermediate available) - this is
-                        # the order most servers/tools expect for a "fullchain" file.
-                        if combined_path and cert_data.get("cert"):
-                            try:
-                                combined_content = cert_data["cert"]
-                                if cert_data.get("intermediate"):
-                                    if not combined_content.endswith("\n"):
-                                        combined_content += "\n"
-                                    combined_content += cert_data["intermediate"]
-                                with open(combined_path, 'w') as f:
-                                    f.write(combined_content)
-                            except Exception as e:
-                                print(f"Error saving combined certificate to {combined_path}: {e}")
-                                return None
+                        if service_checks:
+                            status = install_with_service_check(
+                                files, exec, service_checks, service_sni, cert_data["cert"], service_timeout)
+                            if csr_mode_fingerprint is not None:
+                                cert_data.pop("key", None)  # the local key - not part of the reply
+                                if status == INSTALLED:
+                                    keystore.mark_active(normalized_fqdns, csr_mode_fingerprint)
+                            cert_data['service_check'] = status
+                            cert_data['certificate_replaced'] = status == INSTALLED
+                            return response
+
+                        error = write_files(files)
+                        if error:
+                            print(error)
+                            return None
 
                         # Execute command if provided
                         if exec:
-                            import subprocess
-                            try:
-                                # Execute the command with the file paths as arguments
-                                result = subprocess.run(exec, shell=True, check=True, capture_output=True, text=True)
-                                print(f"Command executed successfully: {result.stdout}")
-                            except subprocess.CalledProcessError as e:
-                                print(f"Command failed with error: {e.stderr}")
+                            exec_ok, output = run_exec(exec)
+                            if not exec_ok:
+                                print(f"Command failed with error: {output}")
                                 return None
-                            except Exception as e:
-                                print(f"Error executing command: {e}")
-                                return None
+                            print(f"Command executed successfully: {output}")
 
+                        if csr_mode_fingerprint is not None:
+                            cert_data.pop("key", None)  # the local key - not part of the reply
+                            keystore.mark_active(normalized_fqdns, csr_mode_fingerprint)
                         cert_data['certificate_replaced'] = True
                         return response
                     else:

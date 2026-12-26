@@ -11,7 +11,7 @@ from typing import Dict, Any, Optional
 from .constants import (
     DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT, DEFAULT_SERVER_CONFIG_FILE,
     CLIENT_PACKAGE_DOWNLOAD_PATH_PREFIX, CLIENT_PACKAGES_CATALOG_PATH, CLIENT_PACKAGES_LIST_PATH,
-    DEFAULT_TIMEOUT
+    DEFAULT_TIMEOUT, MAX_CSR_PEM_LENGTH, CSR_REISSUE_NOW, CSR_REISSUE_MODES
 )
 from .config_watcher import ConfigFileWatcher
 from .http_abuse_tracker import HttpAbuseTracker
@@ -942,10 +942,19 @@ class Server:
             for cert in certificates:
                 if not permission_is_active(cert[0]):  # cert is (relation, certificate)
                     continue
+                relation, certificate = cert
+                if relation.csr_pem:
+                    # CSR mode: this client's own certificate, not the shared one.
+                    valid_from = relation.cert_issued_at
+                    valid_to = relation.cert_validity_end_date
+                else:
+                    valid_from = certificate.last_update
+                    valid_to = certificate.validity_end_date
                 formatted_certs.append({
-                    "name": cert[1].fqdns,  # Use fqdns as certificate name (cert is tuple of relation and certificate)
-                    "valid_from": cert[1].last_update.isoformat() if cert[1].last_update else None,  # Using last_update as valid_from
-                    "valid_to": cert[1].validity_end_date.isoformat() if cert[1].validity_end_date else None  # Using validity_end_date as valid_to
+                    "name": certificate.fqdns,
+                    "valid_from": valid_from.isoformat() if valid_from else None,
+                    "valid_to": valid_to.isoformat() if valid_to else None,
+                    "key_mode": "client" if relation.csr_pem else "server",
                 })
             
             return create_response_message("listcerts", True, {"certificates": formatted_certs})
@@ -985,6 +994,17 @@ class Server:
             if client.status != "confirmed":
                 return create_response_message("certificates", False, {"message": "Client must be confirmed to request certificates"})
             
+            # Client-held-key (CSR) mode: the client sent a CSR instead of
+            # leaving key generation to this server. Stored on the relation
+            # (new or existing - a rekey sends a fresh CSR for a relation that
+            # already has one); crtrequest.py issues this client's own
+            # certificate from it. "key_mode" in the reply lets a client tell
+            # this server apart from an older one that ignores the field.
+            csr_pem = data.get("csr")
+            if csr_pem:
+                return self._handle_csr_certificates_request(client, client_id, sorted_domains, csr_pem,
+                                                             data.get("reissue"))
+
             # Check if client already has a certificate entry for these domains
             from .database import get_client_certificate_relation
             existing_relation = get_client_certificate_relation(client.id, sorted_domains)
@@ -1032,6 +1052,53 @@ class Server:
             logger.error(f"Error handling certificates request: {e}")
             return create_response_message("error", False, {"message": "Certificates request processing failed"})
     
+    def _handle_csr_certificates_request(self, client, client_id: str, fqdns: str,
+                                         csr_pem: str, reissue=None) -> Dict[str, Any]:
+        """CSR-mode part of handle_certificates_request() - see there.
+        reissue: "now" (default) reissues right away when the CSR's key
+        changed; "at_renewal" keeps the certificate and uses the new CSR at
+        its next scheduled renewal."""
+        from .csr_utils import validate_client_csr, InvalidCsr
+        from .database import set_relation_csr
+
+        if reissue is None:
+            reissue = CSR_REISSUE_NOW
+        if reissue not in CSR_REISSUE_MODES:
+            return create_response_message("certificates", False, {
+                "message": f"Invalid reissue value - expected one of: {', '.join(CSR_REISSUE_MODES)}"})
+
+        if not isinstance(csr_pem, str) or len(csr_pem) > MAX_CSR_PEM_LENGTH:
+            return create_response_message("certificates", False, {"message": "Invalid CSR: too large or not text"})
+        try:
+            normalized_csr, key_fingerprint = validate_client_csr(csr_pem, fqdns, client.public_key)
+        except InvalidCsr as e:
+            return create_response_message("certificates", False, {"message": f"Invalid CSR: {e}"})
+
+        ok, created = set_relation_csr(client.id, fqdns, normalized_csr, key_fingerprint,
+                                       reissue_now=(reissue == CSR_REISSUE_NOW))
+        if not ok:
+            return create_response_message("certificates", False, {"message": "Failed to store CSR"})
+
+        if created:
+            import threading
+            from .notify_utils import send_certificate_request_notification
+            threading.Thread(
+                target=send_certificate_request_notification,
+                args=(self.config, client_id, fqdns),
+                daemon=True
+            ).start()
+
+        logger.info(f"Client {client_id}: stored CSR for {fqdns} (key {key_fingerprint[:16]}..., "
+                    f"{'new request' if created else 'existing relation'}, reissue {reissue})")
+        return create_response_message("certificates", True, {
+            "message": ("Certificate request with CSR registered successfully" if created
+                        else "CSR stored for the existing certificate request"),
+            "domains": fqdns,
+            "key_mode": "client",
+            "csr_key_fingerprint": key_fingerprint,
+            "reissue": reissue,
+        })
+
     def handle_certificate_request(self, message: Dict[str, Any]) -> Dict[str, Any]:
         """Handle specific certificate request from client"""
         try:
@@ -1068,11 +1135,8 @@ class Server:
             if not permission_is_active(relation):
                 return create_response_message("certificate", False, {"message": "Access denied: Client does not have permission for this certificate"})
             
-            # Get certificate information from database
-            from .database import get_certificate_info
-            
-            cert_info = get_certificate_info(fqdns)
-            
+            cert_info = _certificate_info_for_relation(relation, fqdns)
+
             if not cert_info:
                 return create_response_message("certificate", False, {"message": "Certificate not found"})
             
@@ -1195,10 +1259,7 @@ class Server:
             if not permission_is_active(relation):
                 return create_response_message("info", False, {"message": "Access denied: Client does not have permission for this certificate"})
 
-            # Get certificate information from database
-            from .database import get_certificate_info
-
-            cert_info = get_certificate_info(fqdns)
+            cert_info = _certificate_info_for_relation(relation, fqdns)
 
             if not cert_info:
                 return create_response_message("info", False, {"message": "Certificate not found"})
@@ -1246,6 +1307,9 @@ class Server:
             if not permission_is_active(relation):
                 return create_response_message("retrieve", False, {"message": "Access denied: Client does not have permission for this certificate"})
             
+            if relation.csr_pem:
+                return self._handle_csr_retrieve(client, client_id, relation, fqdns)
+
             # Get certificate information from database
             from .database import get_certificate_info, get_certificate
             
@@ -1281,6 +1345,7 @@ class Server:
             # Return certificate data components
             response_data = {
                 "fqdns": cert_info['fqdns'],
+                "key_mode": "server",
                 "key_present": cert_info['key_present'],
                 "cert_present": cert_info['cert_present'],
                 "intermediate_present": cert_info['intermediate_present'],
@@ -1294,6 +1359,59 @@ class Server:
         except Exception as e:
             logger.error(f"Error handling retrieve request: {e}")
             return create_response_message("error", False, {"message": "Retrieve request processing failed"})
+
+
+    def _handle_csr_retrieve(self, client, client_id: str, relation, fqdns: str) -> Dict[str, Any]:
+        """retrieve for a CSR-mode relation: the client's own certificate and
+        chain, never a key (the server has none - the client holds it)."""
+        if not relation.cert_pem:
+            return create_response_message("retrieve", False, {"message": "Certificate not yet available for retrieval"})
+
+        from .database import record_certificate_download
+        if not record_certificate_download(client.id, fqdns, relation.cert_validity_end_date):
+            logger.warning(f"Failed to record certificate download for client {client_id}/{fqdns}")
+
+        return create_response_message("retrieve", True, {
+            "fqdns": fqdns,
+            "key_mode": "client",
+            "key_present": False,
+            "cert_present": True,
+            "intermediate_present": bool(relation.cert_intermediates),
+            "key": None,
+            "cert": relation.cert_pem,
+            "intermediate": relation.cert_intermediates or None,
+            "cert_key_fingerprint": relation.cert_key_fingerprint,
+        })
+
+
+def _certificate_info_for_relation(relation, fqdns: str) -> Optional[Dict[str, Any]]:
+    """The info/certificate responses' certificate data for one client's
+    relation: the shared certificate (server-key mode) or the relation's own
+    certificate (CSR mode). Adds "key_mode" either way."""
+    if relation is not None and relation.csr_pem:
+        has_cert = bool(relation.cert_pem)
+        return {
+            'fqdns': fqdns,
+            'validity_end_date': relation.cert_validity_end_date,
+            'format': 'PEM',
+            'certifier': 'Unknown',
+            'key_present': False,
+            'cert_present': has_cert,
+            'intermediate_present': bool(relation.cert_intermediates),
+            'parts_present': [part for part, present in [('certificate', has_cert),
+                                                          ('intermediate', bool(relation.cert_intermediates))]
+                              if present],
+            'id': fqdns,
+            'key_mode': 'client',
+            'csr_key_fingerprint': relation.csr_key_fingerprint,
+            'cert_key_fingerprint': relation.cert_key_fingerprint,
+            'reissue_pending': bool(relation.csr_reissue_pending),
+        }
+    from .database import get_certificate_info
+    cert_info = get_certificate_info(fqdns)
+    if cert_info:
+        cert_info['key_mode'] = 'server'
+    return cert_info
 
 
 # Utility functions for server operations

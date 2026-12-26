@@ -39,8 +39,57 @@ class TestSchemaCurrencyCheck(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.data_dir, ignore_errors=True)
 
+    def _strip_to_0011(self):
+        """Undo just 0012's change (ACME download tracking) - leaves a
+        genuine 0011-shaped database."""
+        with self.engine.connect() as conn:
+            mctx = MigrationContext.configure(conn)
+            ops = Operations(mctx)
+            with ops.batch_alter_table('acme_certificates') as batch_op:
+                batch_op.drop_column('downloaded_at')
+            conn.commit()
+
+    def _strip_to_0010(self):
+        """Also undo 0011's change (renewal-timing columns) - leaves a
+        genuine 0010-shaped database."""
+        self._strip_to_0011()
+        names = ('next_renewal_at', 'ari_window_start', 'ari_window_end', 'ari_next_check_at')
+        with self.engine.connect() as conn:
+            mctx = MigrationContext.configure(conn)
+            ops = Operations(mctx)
+            with ops.batch_alter_table('certificates') as batch_op:
+                for column in names:
+                    batch_op.drop_column(column)
+            with ops.batch_alter_table('client_certificate_relations') as batch_op:
+                for column in names:
+                    batch_op.drop_column('cert_' + column)
+            with ops.batch_alter_table('acme_certificates') as batch_op:
+                batch_op.drop_index('ix_acme_certificates_ari_cert_id')
+                for column in ('ari_cert_id', 'ari_window_start', 'ari_window_end', 'ari_next_check_at'):
+                    batch_op.drop_column(column)
+            with ops.batch_alter_table('acme_orders') as batch_op:
+                batch_op.drop_index('ix_acme_orders_replaces')
+                batch_op.drop_column('replaces')
+            conn.commit()
+
+    def _strip_to_0009(self):
+        """Also undo 0010's change (client-held-key mode columns) - leaves a
+        genuine 0009-shaped database."""
+        self._strip_to_0010()
+        with self.engine.connect() as conn:
+            mctx = MigrationContext.configure(conn)
+            ops = Operations(mctx)
+            with ops.batch_alter_table('client_certificate_relations') as batch_op:
+                for column in ('csr_pem', 'csr_key_fingerprint', 'csr_updated_at', 'csr_reissue_pending',
+                               'cert_pem', 'cert_intermediates', 'cert_validity_end_date',
+                               'cert_key_fingerprint', 'cert_is_staging', 'cert_issued_at',
+                               'last_issuance_attempt_at', 'last_issuance_error'):
+                    batch_op.drop_column(column)
+            conn.commit()
+
     def _strip_to_0008(self):
-        """Undo just 0009's change - leaves a genuine 0008-shaped database."""
+        """Also undo 0009's change - leaves a genuine 0008-shaped database."""
+        self._strip_to_0009()
         with self.engine.connect() as conn:
             mctx = MigrationContext.configure(conn)
             ops = Operations(mctx)
@@ -74,6 +123,24 @@ class TestSchemaCurrencyCheck(unittest.TestCase):
 
     def test_fresh_database_passes(self):
         database.check_schema_is_current()  # must not raise
+
+    def test_stale_at_0011_is_rejected_with_revision_named(self):
+        self._strip_to_0011()
+        with self.assertRaises(database.SchemaOutOfDate) as ctx:
+            database.check_schema_is_current()
+        self.assertIn("0011_ari_renewal", str(ctx.exception))
+
+    def test_stale_at_0010_is_rejected_with_revision_named(self):
+        self._strip_to_0010()
+        with self.assertRaises(database.SchemaOutOfDate) as ctx:
+            database.check_schema_is_current()
+        self.assertIn("0010_client_csr", str(ctx.exception))
+
+    def test_stale_at_0009_is_rejected_with_revision_named(self):
+        self._strip_to_0009()
+        with self.assertRaises(database.SchemaOutOfDate) as ctx:
+            database.check_schema_is_current()
+        self.assertIn("0009_client_last_ip", str(ctx.exception))
 
     def test_stale_at_0008_is_rejected_with_revision_named(self):
         self._strip_to_0008()

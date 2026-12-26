@@ -51,6 +51,13 @@ def _utcnow():
     return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
 
+def _fp(cert_pem):
+    """The issued certificate's real key fingerprint - crtrequest's CSR
+    path now rejects a certificate whose key isn't the CSR's."""
+    from sslcrtsrv.common.csr_utils import certificate_public_key_fingerprint
+    return certificate_public_key_fingerprint(cert_pem)
+
+
 def _make_self_signed_cert_pem(common_name, days=90):
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
@@ -121,7 +128,7 @@ class TestAcmeIndependentOfTraditional(AcmeCoexistenceTestCase):
         acme_cert_pem = _make_self_signed_cert_pem(fqdns)
         cert_dir = self._cert_dir(acme_cert_pem)
         result = crtrequest.update_database_with_certificate_from_csr(
-            cert_dir, fqdns, order.id, csr_key_fingerprint="acme-fp")
+            cert_dir, fqdns, order.id, csr_key_fingerprint=_fp(acme_cert_pem))
         self.assertTrue(result)
 
         # The ACME order got its own, independently-issued certificate...
@@ -136,6 +143,33 @@ class TestAcmeIndependentOfTraditional(AcmeCoexistenceTestCase):
         self.assertEqual(cert_row.private_key, "TRADITIONAL-KEY-PEM")
         self.assertEqual(cert_row.public_key, "TRADITIONAL-CERT-PEM")
         self.assertEqual(cert_row.key_fingerprint, "traditional-fp")
+
+    def test_certificate_for_another_key_is_discarded(self):
+        # acme.sh `--signcsr` signs a CSR built from an existing domain key
+        # instead of the supplied one when its home already holds a key
+        # (fixed by giving every CSR issuance its own home) - the CSR key
+        # check is the second line of defense: such a certificate must never
+        # be attached to the order or the shared row.
+        fqdns = f"wrong-key-{secrets.token_hex(4)}.test"
+        database.create_certificate_entry(fqdns)
+        account = database.create_acme_account(jwk_json="{}", thumbprint=secrets.token_hex(16))
+        order = database.create_acme_order(
+            account_client_id=account.id, fqdns=fqdns, identifiers_json="[]",
+            expires_at=_utcnow() + datetime.timedelta(days=7))
+        self.assertTrue(database.acquire_acme_processing_lock(
+            order.id, fqdns, csr_pem="dummy-csr", csr_key_fingerprint="the-csrs-key"))
+
+        cert_pem = _make_self_signed_cert_pem(fqdns)
+        with mock.patch.object(crtrequest, "load_server_config", return_value={}):
+            result = crtrequest.update_database_with_certificate_from_csr(
+                self._cert_dir(cert_pem), fqdns, order.id, csr_key_fingerprint="the-csrs-key")
+        self.assertFalse(result)
+
+        stored_order = database.get_acme_order(order.id)
+        self.assertEqual(stored_order.status, "processing")
+        self.assertEqual(stored_order.issuance_attempts, 1, "counts as a failed attempt (backoff applies)")
+        self.assertIsNone(database.get_acme_certificate_by_order_id(order.id))
+        self.assertEqual(database.get_certificate(fqdns).public_key, "")
 
     def test_acme_only_fqdns_is_unaffected_by_this_change(self):
         # Regression guard: an fqdns with no traditional-protocol involvement
@@ -153,7 +187,7 @@ class TestAcmeIndependentOfTraditional(AcmeCoexistenceTestCase):
         cert_pem = _make_self_signed_cert_pem(fqdns)
         cert_dir = self._cert_dir(cert_pem)
         result = crtrequest.update_database_with_certificate_from_csr(
-            cert_dir, fqdns, order.id, csr_key_fingerprint="acme-fp")
+            cert_dir, fqdns, order.id, csr_key_fingerprint=_fp(cert_pem))
         self.assertTrue(result)
 
         cert_row = database.get_certificate(fqdns)

@@ -24,22 +24,30 @@ import http.server
 import ipaddress
 import json
 import logging
+import os
 import re
+import threading
 from datetime import timedelta
 from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives import serialization
 
 from . import acme_jose
+from . import ari
+from . import constants as common_constants
 from . import database
 from . import notify_utils
+from .crypto_utils import validate_certificate_bundle
 from .geoip_acl import describe_denial, is_access_permitted
 from .auth_failure_tracker import new_auth_failure_tracker
 from .constants import (
     ACME_MAX_BODY_BYTES,
     ACME_DEFAULT_NONCE_TTL_SECONDS,
     ACME_DEFAULT_ORDER_TTL_DAYS,
-    ACME_DEFAULT_FINALIZE_RETRY_AFTER_SECONDS,
+    ACME_DEFAULT_FINALIZE_RETRY_AFTER_SECONDS, ACME_DEFAULT_TRIGGER_CRTREQUEST_ON_FINALIZE,
+    ACME_DEFAULT_UNDOWNLOADED_LIMIT, ACME_DEFAULT_UNDOWNLOADED_WINDOW_DAYS,
+    ACME_UNDOWNLOADED_RETRY_AFTER_SECONDS,
+    CRTREQUEST_TRIGGER_FILENAME,
     DEFAULT_TIMEOUT,
 )
 
@@ -61,8 +69,12 @@ STANDARD_ERROR_TYPES = {
     'accountDoesNotExist', 'badCSR', 'badNonce', 'badPublicKey',
     'badSignatureAlgorithm', 'malformed', 'orderNotReady',
     'rejectedIdentifier', 'serverInternal', 'unauthorized',
-    'unsupportedIdentifier',
+    'unsupportedIdentifier', 'alreadyReplaced', 'rateLimited',
 }
+
+# RFC 9773: how long an ACME client should wait before asking renewalInfo
+# again (Let's Encrypt sends the same 6 hours).
+ARI_RETRY_AFTER_SECONDS = 6 * 3600
 
 _KID_PATTERN = re.compile(r'/account/(\d+)$')
 
@@ -121,6 +133,9 @@ def _cert_url(config, order_id):
 
 def _intermediate_url(config):
     return _base(config) + '/intermediate'
+
+def _renewal_info_url(config):
+    return _base(config) + '/renewal-info'
 
 def _resource_url(config, handler):
     """The absolute URL this request was actually addressed to - what an
@@ -569,6 +584,7 @@ def handle_directory(handler, session, match, body):
         'newNonce': _new_nonce_url(config),
         'newAccount': _new_account_url(config),
         'newOrder': _new_order_url(config),
+        'renewalInfo': _renewal_info_url(config),
         'meta': {'externalAccountRequired': False},
     }
     _send_acme_json(handler, config, 200, body_out)
@@ -576,6 +592,50 @@ def handle_directory(handler, session, match, body):
 def handle_new_nonce(handler, session, match, body):
     config = handler.server.acme_config
     _send_raw(handler, config, 200, b'', [])
+
+def handle_renewal_info(handler, session, match, body):
+    """RFC 9773 renewalInfo (unauthenticated GET): the suggested renewal
+    window for a certificate this server issued, identified by its CertID.
+    Serves the upstream CA's own window for the relayed certificate when
+    crtrequest.py has fetched one (AcmeCertificate.ari_window_*), otherwise
+    a computed window (ari.default_renewal_window())."""
+    config = handler.server.acme_config
+    found = database.get_acme_certificate_by_ari_cert_id(match.group('cert_id'))
+    if found is None:
+        return _send_problem(handler, config, 404, 'malformed', 'Unknown certificate')
+    cert, _order = found
+    if cert.ari_window_start and cert.ari_window_end:
+        start, end = cert.ari_window_start, cert.ari_window_end
+    else:
+        window = ari.default_renewal_window(cert.certificate_pem)
+        if window is None:
+            return _send_problem(handler, config, 500, 'serverInternal', 'Certificate cannot be parsed')
+        start, end = window
+    body_out = {'suggestedWindow': {'start': _iso8601(start), 'end': _iso8601(end)}}
+    _send_acme_json(handler, config, 200, body_out,
+                    extra_headers=[('Retry-After', str(ARI_RETRY_AFTER_SECONDS))])
+
+def _check_replaces(session, client, fqdns, replaces):
+    """RFC 9773 section 5 checks for newOrder's `replaces`. Returns
+    (problem or None, CertID to store or None); a problem is
+    (status, type, detail). A CertID this server doesn't know is ignored
+    (logged), never rejected - the order itself is still valid."""
+    if replaces is None:
+        return None, None
+    if not isinstance(replaces, str) or not re.fullmatch(ari.CERT_ID_PATTERN, replaces):
+        return (400, 'malformed', 'replaces must be a CertID'), None
+    found = database.get_acme_certificate_by_ari_cert_id(replaces)
+    if found is None:
+        logger.info("new-order: replaces=%r names no certificate issued here - ignored", replaces)
+        return None, None
+    _cert, old_order = found
+    if old_order.account_client_id != client.id:
+        return (403, 'unauthorized', 'The replaced certificate belongs to another account'), None
+    if not set(old_order.fqdns.split(',')) & set(fqdns.split(',')):
+        return (400, 'malformed', 'The replaced certificate shares no identifier with this order'), None
+    if database.acme_certificate_already_replaced(replaces):
+        return (409, 'alreadyReplaced', 'This certificate has already been replaced'), None
+    return None, replaces
 
 def handle_intermediate_download(handler, session, match, body):
     config = handler.server.acme_config
@@ -738,6 +798,9 @@ def handle_new_order(handler, session, match, body):
             return _send_problem(handler, config, 400, 'malformed', reason)
 
     fqdns = _canonicalize_fqdns(identifiers)
+    problem, replaces = _check_replaces(session, client, fqdns, payload.get('replaces'))
+    if problem is not None:
+        return _send_problem(handler, config, *problem)
     existing_cert = session.query(database.Certificate).filter_by(fqdns=fqdns).first()
     if existing_cert and existing_cert.private_key:
         # No longer a hard rejection: the traditional protocol and ACME can
@@ -777,9 +840,29 @@ def handle_new_order(handler, session, match, body):
             auto_approved = database.fqdns_matches_trust_grant(grant, fqdns)
         database.add_client_certificate_relation(client.id, fqdns, status=1 if auto_approved else 0)
 
+    # ACME clients never resume an order - every run starts with new-order. Hand
+    # back this account's still-open order for the same fqdns instead of piling
+    # up a new one per retry (a client waiting for admin approval, or one that
+    # gave up polling). Only never-finalized orders: a processing/valid order's
+    # CSR key belongs to an earlier client run.
+    existing_order = (session.query(database.AcmeOrder)
+                      .filter(database.AcmeOrder.account_client_id == client.id,
+                              database.AcmeOrder.fqdns == fqdns,
+                              database.AcmeOrder.status == 'pending',
+                              database.AcmeOrder.finalized_at.is_(None),
+                              database.AcmeOrder.expires_at > database._utcnow())
+                      .order_by(database.AcmeOrder.created_at.desc())
+                      .first())
+    if existing_order is not None:
+        logger.info("new-order reused open order: order=%d client_id=%d fqdns=%r",
+                    existing_order.id, client.id, fqdns)
+        body_out = _render_order(config, session, existing_order)
+        return _send_acme_json(handler, config, 201, body_out,
+                               extra_headers=[('Location', _order_url(config, existing_order.id))])
+
     order_ttl_days = config.get('acme_order_ttl_days', ACME_DEFAULT_ORDER_TTL_DAYS)
     expires_at = database._utcnow() + timedelta(days=order_ttl_days)
-    order = database.create_acme_order(client.id, fqdns, json.dumps(identifiers), expires_at)
+    order = database.create_acme_order(client.id, fqdns, json.dumps(identifiers), expires_at, replaces=replaces)
     if order is None:
         return _send_problem(handler, config, 500, 'serverInternal', 'Could not create order')
 
@@ -876,6 +959,68 @@ def handle_challenge(handler, session, match, body):
     extra_headers = [('Link', f'<{_authz_url(config, order_id, n)}>; rel="up"')]
     _send_acme_json(handler, config, 200, body_out, extra_headers=extra_headers)
 
+def _request_crtrequest_pass():
+    """Ask for an immediate crtrequest.py pass by touching the trigger file the
+    sslcrtsrv-crtrequest.path unit watches - this process never runs crtrequest.py
+    itself (it runs as a different, less privileged user than the one holding the
+    DNS credentials). Best effort: a failure is logged, never raised, and cron/the
+    timer still pick the order up."""
+    path = os.path.join(common_constants.DATA_DIR, CRTREQUEST_TRIGGER_FILENAME)
+    try:
+        with open(path, 'w') as f:
+            f.write(f"{database._utcnow().isoformat()}\n")
+    except OSError as e:
+        logger.warning("Could not write crtrequest trigger file %s: %s", path, e)
+
+
+def _undownloaded_limit_reached(config, session, order):
+    """True (logged, admin notified) if this account already has
+    acme_undownloaded_limit certificates for the order's fqdns, issued within
+    acme_undownloaded_window_days, that it never downloaded - the pattern of
+    a client that gives up waiting on finalize and starts over with a new
+    key, which otherwise gets one more upstream certificate per run."""
+    limit = int(config.get('acme_undownloaded_limit', ACME_DEFAULT_UNDOWNLOADED_LIMIT) or 0)
+    if limit <= 0:
+        return False
+    days = config.get('acme_undownloaded_window_days', ACME_DEFAULT_UNDOWNLOADED_WINDOW_DAYS)
+    since = database._utcnow() - timedelta(days=days)
+    count = database.count_undownloaded_acme_certificates(order.account_client_id, order.fqdns, since)
+    if count < limit:
+        return False
+    logger.warning("finalize rejected (rateLimited): order=%d client_id=%d fqdns=%r - %d certificate(s) "
+                   "issued within %s days were never downloaded", order.id, order.account_client_id,
+                   order.fqdns, count, days)
+    client = session.query(database.Client).filter_by(id=order.account_client_id).first()
+    account = client.client_id if client is not None else str(order.account_client_id)
+    subject = f"[sslcrtsrv] ACME account {account}: finalize held back for {order.fqdns}"
+    body = (f"ACME account {account} finalized another order for {order.fqdns}, but {count} "
+            f"certificate(s) issued for these names within the last {days} days were never "
+            f"downloaded. The client most likely gives up waiting on finalize and starts over with "
+            f"a new key, which would cost one more upstream certificate per run.\n\n"
+            f"Further finalize requests for these names are refused until fewer than {limit} "
+            f"undownloaded certificates remain within that window. Raise the client's own finalize "
+            f"timeout (certbot: --issuance-timeout), check that issuance starts right after finalize "
+            f"(acme_trigger_crtrequest_on_finalize, sslcrtsrv-crtrequest.path), or set "
+            f"acme_undownloaded_limit to 0 to turn this check off.")
+    threading.Thread(target=notify_utils.notify_error,
+                     args=(config, f"acme_undownloaded:{order.account_client_id}:{order.fqdns}", subject, body),
+                     daemon=True).start()
+    return True
+
+
+def _finalize_csr_key_fingerprint(payload):
+    """Public-key fingerprint of a finalize payload's CSR, or None if the
+    payload/CSR can't be parsed."""
+    try:
+        csr_b64 = json.loads(payload).get('csr') if payload else None
+        if not csr_b64:
+            return None
+        csr = acme_jose.parse_and_validate_csr(acme_jose.decode_b64url(csr_b64))
+        return acme_jose.csr_public_key_fingerprint(csr)
+    except Exception:
+        return None
+
+
 def handle_finalize(handler, session, match, body):
     config = handler.server.acme_config
     order_id = int(match.group('order_id'))
@@ -891,6 +1036,34 @@ def handle_finalize(handler, session, match, body):
         return _send_problem(handler, config, 403, 'unauthorized', 'This order does not belong to your account')
 
     relation = _get_relation(session, order.account_client_id, order.fqdns)
+    if order.status in ('processing', 'valid') and order.finalized_at is not None:
+        # A client that gave up polling after its finalize (issuance here is
+        # asynchronous and can outlast its timeout) may resume the stored order
+        # later and finalize it again instead of downloading - FortiOS does
+        # this. RFC 8555 §7.4 says 403 orderNotReady, which leaves such a
+        # client stuck on that order for good. Same order, same account, same
+        # key as the CSR already accepted: answer with the order's current
+        # state instead, so the client polls/downloads the certificate it
+        # already has. Nothing is changed. Any other key still gets the 403.
+        csr_fingerprint = _finalize_csr_key_fingerprint(result.payload)
+        key_matches = csr_fingerprint is not None and csr_fingerprint == order.csr_key_fingerprint
+        if key_matches:
+            logger.info("finalize repeated for an already finalized order with the same key: "
+                        "order=%d client_id=%d fqdns=%r order.status=%s - returning the order's current state",
+                        order.id, order.account_client_id, order.fqdns, order.status)
+            extra_headers = []
+            if order.status == 'processing':
+                retry_after = config.get('acme_finalize_retry_after_seconds',
+                                         ACME_DEFAULT_FINALIZE_RETRY_AFTER_SECONDS)
+                extra_headers.append(('Retry-After', str(retry_after)))
+            return _send_acme_json(handler, config, 200, _render_order(config, session, order),
+                                   extra_headers=extra_headers)
+        logger.warning(
+            "finalize rejected (orderNotReady): order=%d client_id=%d fqdns=%r order.status=%s "
+            "csr_key_matches=False - the client finalizes an already finalized order with a new key; "
+            "it has to start a new order", order.id, order.account_client_id, order.fqdns, order.status)
+        return _send_problem(handler, config, 403, 'orderNotReady', 'This order is not ready to be finalized')
+
     if order.status != 'pending' or not database.permission_is_active(relation):
         # The key diagnostic signal for "client never progresses past
         # polling" - this is the one place that would show a client
@@ -934,7 +1107,16 @@ def handle_finalize(handler, session, match, body):
     csr_pem = csr.public_bytes(serialization.Encoding.PEM).decode('ascii')
     csr_key_fingerprint = acme_jose.csr_public_key_fingerprint(csr)
 
+    if _undownloaded_limit_reached(config, session, order):
+        return _send_problem(handler, config, 429, 'rateLimited',
+                              'Certificates already issued for these names were never downloaded - '
+                              'fix the client\'s finalize timeout; the administrator was notified',
+                              extra_headers=[('Retry-After', str(ACME_UNDOWNLOADED_RETRY_AFTER_SECONDS))])
+
     if not database.acquire_acme_processing_lock(order.id, order.fqdns, csr_pem, csr_key_fingerprint):
+        logger.warning("finalize rejected (orderConflict): order=%d client_id=%d fqdns=%r - "
+                       "another order for this fqdns is already processing",
+                       order.id, order.account_client_id, order.fqdns)
         return _send_problem(handler, config, 400, 'orderConflict',
                               'Another order for this fqdns is already processing')
 
@@ -946,9 +1128,32 @@ def handle_finalize(handler, session, match, body):
     order.csr_pem = csr_pem
     order.finalized_at = database._utcnow()
 
+    if config.get('acme_trigger_crtrequest_on_finalize', ACME_DEFAULT_TRIGGER_CRTREQUEST_ON_FINALIZE):
+        _request_crtrequest_pass()
+
     retry_after = config.get('acme_finalize_retry_after_seconds', ACME_DEFAULT_FINALIZE_RETRY_AFTER_SECONDS)
     _send_acme_json(handler, config, 200, _render_order(config, session, order),
                      extra_headers=[('Retry-After', str(retry_after))])
+
+def _log_served_chain(order, cert, chain_pem):
+    """One line per certificate download: how many certificates the served
+    chain holds and whether the intermediates actually chain to the leaf - a
+    client reporting it can't build/retrieve the chain is diagnosable from the
+    log alone."""
+    cert_count = chain_pem.count('-----BEGIN CERTIFICATE-----')
+    if not (cert.intermediates or '').strip():
+        logger.warning("certificate download: order=%d fqdns=%r certs_in_chain=%d - no intermediate "
+                       "certificates stored for this order, the client gets the leaf only",
+                       order.id, order.fqdns, cert_count)
+        return
+    ok, reason = validate_certificate_bundle(cert_pem=cert.certificate_pem, intermediate_pem=cert.intermediates)
+    if ok:
+        logger.info("certificate download: order=%d fqdns=%r certs_in_chain=%d chain_ok=True",
+                    order.id, order.fqdns, cert_count)
+    else:
+        logger.warning("certificate download: order=%d fqdns=%r certs_in_chain=%d chain_ok=False - %s",
+                       order.id, order.fqdns, cert_count, reason)
+
 
 def handle_certificate_download(handler, session, match, body):
     config = handler.server.acme_config
@@ -975,8 +1180,11 @@ def handle_certificate_download(handler, session, match, body):
         return _send_problem(handler, config, 500, 'serverInternal', 'Certificate record missing for a valid order')
 
     chain_pem = cert.certificate_pem + (cert.intermediates or '')
+    _log_served_chain(order, cert, chain_pem)
     extra_headers = [('Link', f'<{_intermediate_url(config)}>; rel="up"')]
     _send_acme_pem(handler, config, 200, chain_pem, extra_headers=extra_headers)
+    if cert.downloaded_at is None:
+        database.mark_acme_certificate_downloaded(cert.id)
 
 
 # ---------------------------------------------------------------------------
@@ -987,7 +1195,7 @@ def build_routes(path_prefix):
     """Build the fixed (method, compiled_regex, handler_fn) routing table
     for one running server, from acme_external_url's own path prefix
     (e.g. '/acme'). Built once at server startup, not per-request. Only
-    directory/new-nonce/intermediate are registered under GET/HEAD - every
+    directory/new-nonce/intermediate/renewal-info are registered under GET/HEAD - every
     other resource is reachable only via authenticated POST-as-GET,
     structurally enforcing §5.12's closing requirement rather than relying
     on verify_acme_jws() alone to reject a GET that should never have been
@@ -999,6 +1207,8 @@ def build_routes(path_prefix):
         ('GET', re.compile(f'^{p}/new-nonce$'), handle_new_nonce),
         ('HEAD', re.compile(f'^{p}/new-nonce$'), handle_new_nonce),
         ('GET', re.compile(f'^{p}/intermediate$'), handle_intermediate_download),
+        ('GET', re.compile(f'^{p}/renewal-info/(?P<cert_id>{ari.CERT_ID_PATTERN})$'), handle_renewal_info),
+        ('HEAD', re.compile(f'^{p}/renewal-info/(?P<cert_id>{ari.CERT_ID_PATTERN})$'), handle_renewal_info),
         ('POST', re.compile(f'^{p}/new-account$'), handle_new_account),
         ('POST', re.compile(f'^{p}/new-order$'), handle_new_order),
         ('POST', re.compile(f'^{p}/account/(?P<client_id>\\d+)/orders$'), handle_account_orders),
@@ -1057,7 +1267,7 @@ class AcmeRequestHandler(http.server.BaseHTTPRequestHandler):
         # checked before route matching, body reading, or opening a DB
         # session, so a disallowed source is turned away as cheaply as
         # possible and never reaches any per-endpoint logic (including the
-        # three unauthenticated endpoints - directory/new-nonce/intermediate -
+        # unauthenticated endpoints - directory/new-nonce/intermediate/renewal-info -
         # that never go through verify_acme_jws()). A minimal, bodyless
         # response is used instead of _send_raw()/_send_problem()
         # deliberately: those always issue a fresh Replay-Nonce via a DB

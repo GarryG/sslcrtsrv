@@ -2,6 +2,45 @@
 
 Generated from `debian/changelog` - see that file for Debian packaging detail omitted here.
 
+## 1.0.2 - 2026-12-26
+
+- new CSR mode: clients keep their private keys (scs-client request --csr, --key-name, --key-type); the server stores CSR and certificate per client
+- scs-client: new rekey command and client_key_rotated notification event
+- crtrequest issues CSR-mode certificates per client via acme.sh --signcsr
+- schema migration 0010_client_csr (run scs-dbmigrate)
+- admin tools show the key mode (server/client) per client and certificate
+- fixed: ACME-relay and traditional issuance shared one acme.sh home, so a relayed certificate could carry the server key instead of the CSR's
+- fixed: crtrequest needed python3-josepy even without the ACME server
+- crtrequest renews at the CA's ARI (RFC 9773) time from acme.sh, re-checked daily, or 14 days before expiry, whichever comes first
+- schema migration 0011_ari_renewal (run scs-dbmigrate)
+- crtmanager list and admintui show a "Renew at" column
+- acme-server: RFC 9773 renewalInfo endpoint serving the upstream CA's window (fetched daily by crtrequest); newOrder "replaces" is checked
+- fixed: a server-key client got no certificate when a CSR-mode or ACME certificate for the same names was issued first
+- scs-client: client-held keys have a lifetime (default 12 months, up to 36); retrieve replaces expired keys, used at the next renewal
+- scs-client rekey: --at-renewal and --key-lifetime options
+- scs-client retrieve --service-check: verify the service serves the new certificate (TLS or STARTTLS), else restore the previous files
+- scs-client retrieve: new exit codes 11 (rolled back), 12 (service failed)
+- fixed: acme-server rejected renewals with alreadyReplaced after a failed replacement order
+- acme-server: records certificate downloads; finalize is refused (429) after 2 undownloaded certificates for the same names within 7 days
+- schema migration 0012_acme_download_tracking (run scs-dbmigrate)
+- acme-server defaults: acme_trigger_crtrequest_on_finalize true, acme_finalize_retry_after_seconds 15
+
+## 1.0.1 - 2026-12-08
+
+- crtrequest now runs as the new dedicated system user sslcrtsrv-issuer, the only account holding the DNS API credentials; started as root (cron, admintui via sudo) it drops to that user
+- new systemd units: sslcrtsrv-crtrequest.service/.timer (scheduled pass, replaces the hand-written cron line) and .path (pass right after an ACME finalize, with the new acme_trigger_crtrequest_on_finalize option)
+- crtrequest: overlapping passes are prevented by a run lock - a scheduled pass skips, admintui's "Issue now" waits up to 10 minutes
+- packaging: shared directories are setgid/group-writable for both service users; the RPM package now creates and owns its directories
+- fixed: keysrv.db's chmod on startup crashed for any user but its owner
+- fixed: scs-crtmanager init-db-key run via sudo left the DB-encryption private key root-owned, unreadable for the server service
+- fixed: the .deb never shipped sslcrtsrv-acme-server.service
+- docs: upgrade notes for 1.0.0 -> 1.0.1 (move acme.sh out of /root) and an owner/mode table for every path, in the English and German manuals
+- scs-crtrequest(1) now documents --verbose/--summary, the issuer user and the run lock; scs-acme-server(1) the finalize trigger
+- acme-server: new-order returns the account's open order for the same names instead of creating one per client retry; orderConflict is logged
+- acme-server: a repeated finalize of an already finalized order with the same key returns the order instead of orderNotReady (FortiGate renewals)
+- acme-server: each certificate download logs the served chain's length and whether the intermediates match
+- fixed: crtrequest's batch pass also issued traditional certificates for names approved only for ACME accounts
+
 ## 1.0.0 - 2026-12-05
 
 - fixed: crtrequest's DNS delegation check only verified a wildcard domain's own CNAME, not the base domain's - Let's Encrypt also requires the base domain's _acme-challenge CNAME even when it isn't itself a SAN

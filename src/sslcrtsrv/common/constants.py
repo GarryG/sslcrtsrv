@@ -64,6 +64,17 @@ MAX_MESSAGE_SIZE = 2 * 1024 * 1024  # 2 MiB
 MAX_SIGNATURE_SIZE = 4096  # RSA-PSS signatures are exactly key_size/8 bytes (256 for RSA-2048)
 MAX_DECOMPRESSED_MESSAGE_SIZE = 2 * 1024 * 1024  # 2 MiB
 
+# Upper bound for a client's CSR (client-held-key mode). A 4096-bit RSA CSR
+# with a long SAN list stays far below this.
+MAX_CSR_PEM_LENGTH = 64 * 1024
+
+# "reissue" field of a CSR-mode certificates request: whether a CSR with a
+# new key replaces the certificate right away ("now", e.g. `rekey`) or only at
+# its next scheduled renewal ("at_renewal", key-lifetime rotation).
+CSR_REISSUE_NOW = "now"
+CSR_REISSUE_AT_RENEWAL = "at_renewal"
+CSR_REISSUE_MODES = (CSR_REISSUE_NOW, CSR_REISSUE_AT_RENEWAL)
+
 # Registration anti-replay settings: bounds how old/skewed a registration
 # attempt's timestamp may be, and how long its nonce is remembered server-side
 REGISTRATION_NONCE_BYTES = 16
@@ -104,6 +115,20 @@ DEFAULT_LOG_DIR = f"{DATA_DIR}/logs"
 DEFAULT_LOG_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB per file before rotating
 DEFAULT_LOG_BACKUP_COUNT = 5              # plus this many rotated-out backups
 
+# Dedicated system account crtrequest.py runs as (sole owner of the DNS API
+# credentials and the per-certificate acme.sh directories). crtrequest.py
+# drops to it when started as root; packaging creates it.
+ISSUER_USER = "sslcrtsrv-issuer"
+
+# Both live in the runtime DATA_DIR (read it via the constants module, not a
+# `from .constants import DATA_DIR`, which keeps the import-time default even
+# after configure_database() relocated it).
+CRTREQUEST_LOCK_FILENAME = "crtrequest.lock"
+CRTREQUEST_TRIGGER_FILENAME = "crtrequest.trigger"
+# How long a targeted crtrequest.py run (--cert-name/--force-dns-refresh)
+# waits for a running pass before giving up - above acme.sh's own 600 s timeout.
+CRTREQUEST_LOCK_WAIT_SECONDS = 600
+
 # web_admin's PHP process runs as a different OS user than server.py (e.g.
 # www-data vs. a dedicated sslcrtsrv service account), but needs read/write
 # access to keysrv.db and server_config.json, and read access to
@@ -124,6 +149,10 @@ DEFAULT_LOG_BACKUP_COUNT = 5              # plus this many rotated-out backups
 # reached, symlink or not.
 SHARED_DIR_MODE = 0o750
 SHARED_FILE_MODE = 0o660
+# DATA_DIR and the log directory are written by both service users
+# (sslcrtsrv and ISSUER_USER, a member of the sslcrtsrv group): the SQLite
+# journal, the crtrequest lock file and each tool's own log file.
+SHARED_DATA_DIR_MODE = 0o770
 
 # ACME provider settings: Certificate.acme_provider identifies which ACME CA
 # acme.sh should use for a given certificate (passed as its --server value),
@@ -148,7 +177,18 @@ ACME_DEFAULT_LISTEN = "127.0.0.1"
 ACME_DEFAULT_PORT = 5580
 ACME_DEFAULT_NONCE_TTL_SECONDS = 3600
 ACME_DEFAULT_ORDER_TTL_DAYS = 7
-ACME_DEFAULT_FINALIZE_RETRY_AFTER_SECONDS = 300
+# Short, so clients that honor Retry-After poll again well within their own
+# finalize timeout (certbot: 90 s) once the triggered pass has issued.
+ACME_DEFAULT_FINALIZE_RETRY_AFTER_SECONDS = 15
+ACME_DEFAULT_TRIGGER_CRTREQUEST_ON_FINALIZE = True
+# Finalize is refused (429 rateLimited) once an account has this many
+# certificates for the same fqdns, issued within the window, that it never
+# downloaded - a client that keeps timing out on finalize otherwise gets a
+# new upstream certificate on every run (Let's Encrypt allows 5 duplicates
+# per week). 0 turns the check off.
+ACME_DEFAULT_UNDOWNLOADED_LIMIT = 2
+ACME_DEFAULT_UNDOWNLOADED_WINDOW_DAYS = 7
+ACME_UNDOWNLOADED_RETRY_AFTER_SECONDS = 3600
 ACME_DEFAULT_MAX_ISSUANCE_ATTEMPTS = 20
 ACME_DEFAULT_UNCONFIRMED_ACCOUNT_RETENTION_DAYS = 30
 

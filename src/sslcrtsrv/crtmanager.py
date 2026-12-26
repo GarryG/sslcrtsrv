@@ -6,6 +6,7 @@ Handles certificate management in the database and client access permissions
 
 import argparse
 import logging
+import glob
 import os
 import shutil
 import sys
@@ -349,6 +350,20 @@ def _format_date(value):
     except Exception:
         return str(value)
 
+def renewal_display(acme_provider, validity_end_date, next_renewal_at) -> str:
+    """When crtrequest.py renews a certificate (see its renewal_due()): the
+    stored ARI/acme.sh time, or 14 days before expiry if that is earlier or
+    no time is stored."""
+    from .common.constants import MANUAL_ACME_PROVIDER
+    if acme_provider == MANUAL_ACME_PROVIDER:
+        return "manual"
+    if not hasattr(validity_end_date, 'tzinfo'):
+        return "N/A"
+    safety_net = validity_end_date - datetime.timedelta(days=14)
+    if next_renewal_at is not None and next_renewal_at.replace(tzinfo=None) <= safety_net.replace(tzinfo=None):
+        return f"{next_renewal_at.strftime('%Y-%m-%d')} (ARI)"
+    return f"{safety_net.strftime('%Y-%m-%d')} (14d)"
+
 def get_certificate_rows(show_clients=False):
     """Pure data form of the per-certificate rows list_certificates() renders:
     one dict per issued certificate, with display-ready strings plus the
@@ -388,6 +403,8 @@ def get_certificate_rows(show_clients=False):
             'last_update': last_update,
             'last_update_str': _format_date(last_update),
             'provider_str': provider_str,
+            'next_renewal_at': cert.next_renewal_at,
+            'renewal_str': renewal_display(cert.acme_provider, validity_end_date, cert.next_renewal_at),
             'is_expired': is_expired,
             'is_near_expiry': is_near_expiry,
             'clients': fqdn_clients.get(fqdns, []) if show_clients else None,
@@ -413,6 +430,7 @@ def list_certificates(show_clients=False):
         table.add_column("Valid until")
         table.add_column("Last Update")
         table.add_column("Provider")
+        table.add_column("Renew at")
         table.add_column("Clients")
     else:
         table = Table(title="Certificate List", show_header=True, header_style="bold magenta")
@@ -421,6 +439,7 @@ def list_certificates(show_clients=False):
         table.add_column("Valid until")
         table.add_column("Last Update")
         table.add_column("Provider")
+        table.add_column("Renew at")
 
     for row in rows:
         id_display = str(row['id']) if row['id'] is not None else ""
@@ -433,14 +452,14 @@ def list_certificates(show_clients=False):
         if show_clients:
             client_list = ", ".join(row['clients']) if row['clients'] else "None"
             if row['is_expired']:
-                table.add_row(id_display, row['fqdns_display'], validity_str, row['last_update_str'], row['provider_str'], client_list, style="red")
+                table.add_row(id_display, row['fqdns_display'], validity_str, row['last_update_str'], row['provider_str'], row['renewal_str'], client_list, style="red")
             else:
-                table.add_row(id_display, row['fqdns_display'], validity_str, row['last_update_str'], row['provider_str'], client_list)
+                table.add_row(id_display, row['fqdns_display'], validity_str, row['last_update_str'], row['provider_str'], row['renewal_str'], client_list)
         else:
             if row['is_expired']:
-                table.add_row(id_display, row['fqdns_display'], validity_str, row['last_update_str'], row['provider_str'], style="red")
+                table.add_row(id_display, row['fqdns_display'], validity_str, row['last_update_str'], row['provider_str'], row['renewal_str'], style="red")
             else:
-                table.add_row(id_display, row['fqdns_display'], validity_str, row['last_update_str'], row['provider_str'])
+                table.add_row(id_display, row['fqdns_display'], validity_str, row['last_update_str'], row['provider_str'], row['renewal_str'])
 
     # Also add requested certificates to the table if --clients is used
     requested_rows = get_requested_certificate_rows() if show_clients else []
@@ -456,12 +475,14 @@ def list_certificates(show_clients=False):
         req_table.add_column("FQDNs")
         req_table.add_column("Status")
         req_table.add_column("Valid Until")
+        req_table.add_column("Key")
 
         for row in requested_rows:
             fqdns_display = row['fqdns'].replace(',', ' ') if row['fqdns'] else ""
             client_ids = requested_by_fqdn.get(row['fqdns'], [])
             client_id_display = ", ".join(client_ids) if client_ids else ""
-            req_table.add_row(client_id_display, fqdns_display, row['status_text'], str(row['valid_until']))
+            req_table.add_row(client_id_display, fqdns_display, row['status_text'], str(row['valid_until']),
+                              row.get('key_mode', 'server'))
 
         console.print(req_table)
 
@@ -548,7 +569,7 @@ def delete_certificate_and_directory(fqdns: str) -> bool:
     """Delete a certificate's DB row, then clean up its acme.sh working
     directory on disk if one exists.
 
-    request_new_certificate()/renew_certificate() (crtrequest.py) give every
+    request_new_certificate()/request_new_certificate_from_csr() (crtrequest.py) give every
     certificate its own, isolated acme.sh --home directory -
     cert_home_dir/cert-<id>, nothing else reads or writes it - so once
     the DB row is gone that directory is unconditionally orphaned. Left
@@ -572,8 +593,13 @@ def delete_certificate_and_directory(fqdns: str) -> bool:
     if cert_id is not None:
         cert_home_dir = load_server_config().get('cert_home_dir')
         if cert_home_dir:
-            cert_dir = certificate_directory_path(cert_home_dir, cert_id)
-            if os.path.isdir(cert_dir):
+            # cert-<id> (server-key issuance) plus every cert-<id>-<suffix>
+            # (CSR-based issuance: client-held keys, ACME accounts).
+            base = certificate_directory_path(cert_home_dir, cert_id)
+            cert_dirs = [base] + sorted(glob.glob(glob.escape(base) + '-*'))
+            for cert_dir in cert_dirs:
+                if not os.path.isdir(cert_dir):
+                    continue
                 try:
                     shutil.rmtree(cert_dir)
                     print(f"Removed acme.sh directory {cert_dir} for deleted certificate {fqdns}")
@@ -626,9 +652,11 @@ def list_requested_certificates():
     table.add_column("FQDNs")
     table.add_column("Status")
     table.add_column("Valid Until")
+    table.add_column("Key")
 
     for row in rows:
-        table.add_row(row['client_id'], row['fqdns'], row['status_text'], row['valid_until'])
+        table.add_row(row['client_id'], row['fqdns'], row['status_text'], str(row['valid_until']),
+                      row.get('key_mode', 'server'))
 
     console.print(table)
 

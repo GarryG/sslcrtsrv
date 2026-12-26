@@ -1,7 +1,7 @@
 
 # SSLCrtSrv Handbuch
 
-*Version: 1.0.0 / Letzte Aktualisierung: 2026-12-05* 
+*Version: 1.0.2 / Letzte Aktualisierung: 2026-12-26* 
 
 SSLCrtSrv ist ein selbst gehostetes Client/Server-System zum zentralen Anfordern, Ausstellen und sicheren Verteilen von TLS-Zertifikaten - per ACME-DNS-01-Automatisierung oder manuellem Upload - an beliebig viele registrierte Client-Hosts. Ein Administrator und ein Server ersetzen die manuelle Zertifikatsverwaltung pro Host über eine gesamte Host-Landschaft hinweg.
 
@@ -92,6 +92,7 @@ SSLCrtSrv ist ein selbst gehostetes Client/Server-System zum zentralen Anfordern
     - [9.12.2. FortiGate (FortiOS bis 7.4)](#9122-fortigate-fortios-bis-74)
   - [9.13. Netblock- und GeoIP-Zugriffskontrolle](#913-netblock--und-geoip-zugriffskontrolle)
   - [9.14. systemd-Hardening](#914-systemd-hardening)
+  - [9.15. Private Schlüssel beim Client (CSR-Modus)](#915-private-schlüssel-beim-client-csr-modus)
 
 - [10. Benachrichtigungen](#10-benachrichtigungen)
   - [10.1. E-Mail-Benachrichtigungen](#101-e-mail-benachrichtigungen)
@@ -145,6 +146,7 @@ Seine Ziele, geordnet danach, wie direkt sie dieses Problem adressieren:
 - Automatisierte ACME-Ausstellung und -Erneuerung über `acme.sh` mittels DNS-01-Challenges - einschließlich eines CNAME-Delegationsverfahrens (siehe `TECHNICAL_REFERENCE.de.md` Abschnitt 2.5) für Organisationen, deren primäres DNS selbst keine dynamischen Updates akzeptieren kann.
 - Überprüfung der DNS-Delegation, standardmäßig vor jedem Ausstellungs-/Erneuerungsversuch aktiv - erkennt einen fehlenden oder falsch konfigurierten CNAME-Eintrag, bevor er eine Erneuerung scheitern lässt.
 - Verschlüsselung gespeicherter privater Zertifikatsschlüssel im Ruhezustand (at rest), mit einem Schlüsselpaar, das vollständig von den Transportschlüsseln für Client/Server getrennt ist.
+- Optional private Schlüssel nur beim Client (CSR-Modus, Abschnitt 9.15): Ein Client erzeugt und behält seinen eigenen Schlüssel und sendet nur einen CSR, sodass der Server den privaten Schlüssel dieses Zertifikats nie besitzt. Standard bleiben serverseitige Schlüssel; der Modus wird pro Client und Zertifikat gewählt.
 - Live-Reload der Konfigurationsdatei: Der Server überwacht seine eigene Konfigurationsdatei und startet sich bei Änderungen automatisch neu, ohne dass ein manueller Neustart oder die Unterstützung eines externen Supervisors erforderlich ist.
 - Ein Vollbild-Terminal-Admin-Dashboard (`admintui`), das die alltägliche Zertifikats- und Client-Administration an einem Ort abdeckt, auf denselben zugrunde liegenden Funktionen aufbaut wie die spezialisierten CLIs und diese Vorgänge komfortabler macht als die Arbeit mit Kommandozeilenoptionen.
 - Integrierte Client-Selbstaktualisierung: Der Server kann Client-Installationspakete bereitstellen (dateiformatunabhängig), und der Client kann nach einer neueren Version von sich selbst suchen und diese installieren.
@@ -292,9 +294,9 @@ die Pakete `../sslcrtsrv-client_<version>-1_all.deb` und `../sslcrtsrv-server_<v
 
 Hängt von `sslcrtsrv-client` ab (die Installation zieht das Client-Paket also mit, da das Server-Paket nur das enthält, was *zusätzlich* zum Client benötigt wird - welche Dateien genau in welchem Paket liegen, beschreibt Abschnitt 8.1), außerdem von `python3-sqlalchemy`, `python3-textual`, `python3-pytz`, `python3-rich` und `adduser`. `python3-rich` ist hier aufgeführt (und nicht bei `sslcrtsrv-client`), weil `crtmanager.py`/`cltmanager.py`/`admintui` es zwingend benötigen, anders als `client.py` (Abschnitt 2.2). Empfohlen (keine harten Abhängigkeiten) werden `acme.sh` und `bind9-dnsutils` (Abschnitt 2.3). Die Installation:
 
-- Legt einen eigenen Systembenutzer und eine eigene Gruppe `sslcrtsrv` an (`adduser --system --group`).
-- Legt `/etc/sslcrtsrv` und `/opt/sslcrtsrv` an, sofern noch nicht vorhanden, mit Eigentümer `root:sslcrtsrv` und Modus `0750`.
-- Liefert die systemd-Unit `sslcrtsrv-server.service` mit, aktiviert oder startet sie aber nicht (Abschnitt 4.4).
+- Legt zwei Systembenutzer an (`adduser --system --group`): `sslcrtsrv`, unter dem die aus dem Netz erreichbaren Dienste `scs-server`/`scs-acme-server` laufen, und `sslcrtsrv-issuer`, unter dem `crtrequest.py` läuft und der als einziges Konto die Zugangsdaten für die DNS-API und die `acme.sh`-Verzeichnisse der einzelnen Zertifikate besitzt. `sslcrtsrv-issuer` ist außerdem Mitglied der Gruppe `sslcrtsrv`, für die gemeinsame Datenbank und das Log-Verzeichnis.
+- Legt `/etc/sslcrtsrv`, `/opt/sslcrtsrv`, `/opt/sslcrtsrv/logs` und `/opt/sslcrtsrv/certs` an, sofern noch nicht vorhanden, und setzt bei jeder Installation bzw. jedem Upgrade deren Eigentümer und Modi (Abschnitt 8.1).
+- Liefert die systemd-Units `sslcrtsrv-server.service`, `sslcrtsrv-acme-server.service` und `sslcrtsrv-crtrequest.service` mit zugehörigem `.timer` und `.path` mit, aktiviert oder startet sie aber nicht (Abschnitt 4.4).
 - Installiert `scs-server`, `scs-crtmanager`, `scs-cltmanager`, `scs-crtrequest` und `scs-admintui`.
 
 Zu diesem Zeitpunkt ist noch nichts nutzbar - `scs-server init` (Abschnitt 4.3.1) muss noch einmalig ausgeführt werden.
@@ -415,7 +417,19 @@ sudo systemctl enable --now sslcrtsrv-server
 
 aktiviert und startet die vom Debian-Paket mitgelieferte Unit `sslcrtsrv-server.service` (Abschnitt 4.1.1) - sie verweigert den Start, solange `server_config.json` nicht existiert (d. h. `scs-server init` noch nicht ausgeführt wurde). `systemctl status sslcrtsrv-server` / `journalctl -u sslcrtsrv-server` zeigen ihren Status und ihre Log-Ausgabe; bei einem Fehler startet sie sich automatisch neu (`Restart=on-failure`, `RestartSec=5`), unabhängig vom Live-Reload der Konfigurationsdatei, das in Abschnitt 2.6 von `TECHNICAL_REFERENCE.de.md` beschrieben ist.
 
-Die Unit läuft nicht als `root`, sondern als eigener, unprivilegierter Systembenutzer `sslcrtsrv` (Abschnitt 4.1.1) - das Postinstall-Skript des Pakets macht diesen Benutzer zum tatsächlichen Eigentümer von `/etc/sslcrtsrv`/`/opt/sslcrtsrv` (nicht nur zum Gruppenmitglied), gerade damit der Server dort seine eigenen Dateien (`keysrv.db`, das Verzeichnis `cert-<id>` jedes Zertifikats, ...) ohne Root-Rechte anlegen und verwalten kann.
+Die Unit läuft nicht als `root`, sondern als eigener, unprivilegierter Systembenutzer `sslcrtsrv` (Abschnitt 4.1.1) - das Postinstall-Skript des Pakets macht diesen Benutzer zum tatsächlichen Eigentümer von `/etc/sslcrtsrv`/`/opt/sslcrtsrv` (nicht nur zum Gruppenmitglied), gerade damit der Server dort seine eigenen Dateien (`keysrv.db`, Logdateien, ...) ohne Root-Rechte anlegen und verwalten kann. `sslcrtsrv-acme-server.service` läuft auf dieselbe Weise.
+
+**Die Zertifikatsausstellung** (`crtrequest.py`) hat eigene Units, die als `sslcrtsrv-issuer` laufen:
+
+```
+sudo systemctl enable --now sslcrtsrv-crtrequest.timer
+sudo systemctl enable --now sslcrtsrv-crtrequest.path
+```
+
+- `sslcrtsrv-crtrequest.timer` startet alle 10 Minuten einen Durchlauf (Abschnitt 9.3).
+- `sslcrtsrv-crtrequest.path` startet einen Durchlauf direkt nach einem erfolgreichen ACME-`finalize`, sofern `acme_trigger_crtrequest_on_finalize` nicht `false` ist (Abschnitte 5.1/9.10) - nur zusammen mit `scs-acme-server` sinnvoll.
+
+Beide starten den einmalig laufenden Dienst `sslcrtsrv-crtrequest.service` (`scs-crtrequest --notify`), der den Start verweigert, solange nicht sowohl `server_config.json` als auch `crtrequest_config.json` existieren; `journalctl -u sslcrtsrv-crtrequest` zeigt jeden Durchlauf.
 
 **Wenn Sie einen Pfad von seinem Standardort wegverlegen** (`--datadir`/`data_dir`, `--certdir`/`cert_home_dir` oder `--config` selbst, wenn es auf etwas anderes als `/etc/sslcrtsrv/server_config.json` zeigt): Beide mitgelieferten Units setzen außerdem `ProtectSystem=strict` mit `ReadWritePaths=/opt/sslcrtsrv /etc/sslcrtsrv` (Abschnitt 9.14) - alles, was der Server schreiben muss und was nun *außerhalb* dieser beiden Pfade liegt, ist für ihn schreibgeschützt, und Start bzw. Schreibvorgänge schlagen fehl. Fügen Sie den neuen Pfad über ein Drop-in-Override hinzu, statt die paketierte Unit-Datei direkt zu bearbeiten (die sonst bei einem Paket-Upgrade überschrieben würde):
 ```
@@ -426,7 +440,7 @@ und ergänzen Sie
 [Service]
 ReadWritePaths=/opt/sslcrtsrv /etc/sslcrtsrv /your/custom/path
 ```
-(wiederholen Sie dies auch für `sslcrtsrv-acme-server`, falls dieser ebenfalls betroffen ist - er teilt sich dasselbe `data_dir`/`BASE_CONFIG_DIR`). Das Schlüsselpaar für die DB-Verschlüsselung ist das Einzige, was sich *niemals* verlegen lässt (es liegt unabhängig von `--datadir` immer unter `/etc/sslcrtsrv`, siehe Hinweis in Abschnitt 5.1) - es benötigt hier daher nie einen eigenen Eintrag.
+(wiederholen Sie dies auch für `sslcrtsrv-acme-server`, falls dieser ebenfalls betroffen ist - er teilt sich dasselbe `data_dir`/`BASE_CONFIG_DIR`). `sslcrtsrv-crtrequest.service` benötigt dasselbe Override bei einem verlegten `data_dir`/`cert_home_dir` (Standard ist `ReadWritePaths=/opt/sslcrtsrv`), und `sslcrtsrv-crtrequest.path` überwacht `/opt/sslcrtsrv/crtrequest.trigger` - lassen Sie dessen `PathModified=` mit `sudo systemctl edit sslcrtsrv-crtrequest.path` auf `<data_dir>/crtrequest.trigger` zeigen. Das Schlüsselpaar für die DB-Verschlüsselung ist das Einzige, was sich *niemals* verlegen lässt (es liegt unabhängig von `--datadir` immer unter `/etc/sslcrtsrv`, siehe Hinweis in Abschnitt 5.1) - es benötigt hier daher nie einen eigenen Eintrag.
 
 ### 4.5. Upgrade
 
@@ -439,6 +453,13 @@ ReadWritePaths=/opt/sslcrtsrv /etc/sslcrtsrv /your/custom/path
   ```
 
   Dabei wird der Katalog des Servers geprüft, das Paket nur heruntergeladen, wenn es tatsächlich neuer ist als die eigene `sslcrtsrv.__version__` des laufenden Clients, und (sofern `--update-command` angegeben ist) anschließend dieser Befehl ausgeführt, um das Heruntergeladene tatsächlich zu installieren.
+
+**Server, auf denen `crtrequest.py` als root lief** (die Cron-Zeile aus Abschnitt 9.3, `acme.sh` unter `/root` installiert): Das Paket-Upgrade übergibt die vorhandenen Zertifikatsverzeichnisse, `crtrequest_config.json` und `crtrequest.log` an `sslcrtsrv-issuer` und korrigiert Gruppe und Modus der gemeinsam genutzten Dateien, jeweils für die Standardpfade. Zwei Schritte bleiben manuell:
+
+1. Verschieben Sie `acme.sh` aus jedem Home-Verzeichnis heraus - `sslcrtsrv-issuer` kann `/root` und `/home` nicht erreichen, und `sslcrtsrv-crtrequest.service` blendet sie aus (`ProtectHome=true`). Installieren Sie es an einen Systempfad und lassen Sie `ACME_SH_PATH` in `crtrequest_config.json` (Abschnitt 5.3) darauf zeigen, z. B. `./acme.sh --install --home /opt/acme.sh --nocron` und anschließend `"ACME_SH_PATH": "/opt/acme.sh/acme.sh"`. Jedes Zertifikat hält seinen gesamten `acme.sh`-Zustand in seinem eigenen Verzeichnis unter `cert_home_dir`, sonst muss also nichts verschoben werden. Das Paket gibt eine Warnung aus, solange `ACME_SH_PATH` noch in ein Home-Verzeichnis zeigt.
+2. Bei verlegten Pfaden (`--datadir`/`--certdir`/`log_dir`) setzen Sie Eigentümer und Modi aus Abschnitt 8.1 von Hand.
+
+Vorhandene Cron-Zeilen, die `scs-crtrequest` als root ausführen, funktionieren weiter - `crtrequest.py` wechselt selbst zu `sslcrtsrv-issuer` (Abschnitt 6.5) -, empfohlen wird aber der mitgelieferte Timer als Ersatz (Abschnitt 9.3).
 
 ### 4.6. ACME-Server-Einrichtung und Reverse Proxy
 
@@ -500,7 +521,7 @@ rpmbuild --define "version <version>" -ba packaging/rpm/sslcrtsrv.spec
 
 (erfordert zuvor installierte Pakete `rpm-build`, `python3-devel`, `python3-setuptools` und `python3-rpm-macros` - ein Quell-Tarball namens `sslcrtsrv-<version>.tar.gz` muss bereits in `~/rpmbuild/SOURCES/` liegen, z. B. über `git archive --prefix=sslcrtsrv-<version>/ -o ~/rpmbuild/SOURCES/sslcrtsrv-<version>.tar.gz HEAD`). Fertig gebaute `.rpm`s werden für jedes getaggte Release automatisch an dessen GitHub-Seite angehängt (siehe unten), zusammen mit den `.deb`s und den einfachen Tarballs (Abschnitt 4.2) - das Bauen aus der Spec-Datei von Hand ist nur für einen unveröffentlichten/lokalen Build nötig.
 
-Dieselben systemd-Units, derselbe dedizierte Systembenutzer bzw. dieselbe Systemgruppe `sslcrtsrv`, dieselbe Verzeichnisstruktur `/etc/sslcrtsrv`/`/opt/sslcrtsrv` und derselbe Zustand „installiert, aber nicht aktiviert/gestartet“ wie beim Debian-Paket (Abschnitte 4.4/4.1.1) - das `%pre`-Scriptlet von `sslcrtsrv-server` legt den Benutzer an, entsprechend `debian/sslcrtsrv-server.postinst`.
+Dieselben systemd-Units, dieselben dedizierten Systembenutzer `sslcrtsrv`/`sslcrtsrv-issuer`, dieselbe Verzeichnisstruktur `/etc/sslcrtsrv`/`/opt/sslcrtsrv` mit denselben Eigentümern und Modi und derselbe Zustand „installiert, aber nicht aktiviert/gestartet“ wie beim Debian-Paket (Abschnitte 4.4/4.1.1/8.1) - das `%pre`-Scriptlet von `sslcrtsrv-server` legt die Benutzer an, das Paket besitzt die Verzeichnisse, und sein `%post`-Scriptlet korrigiert vorhandene Dateien, entsprechend `debian/sslcrtsrv-server.postinst`.
 
 **Automatisierte Builds:** `.github/workflows/release.yml` baut die `.deb`s, diese RPM-Spec, die generischen Tarballs (Abschnitt 4.2) und einen einfachen Quell-Tarball und hängt sie alle an das GitHub-Release für jeden gepushten Tag `v<version>` an (derselbe Tag, den `internal/tools/publish_public_repo.py` beim Veröffentlichen einer neuen Version anlegt) - für ein getaggtes Release muss nichts von Hand gebaut oder hochgeladen werden.
 
@@ -547,8 +568,11 @@ Wird von `scs-server init` (Abschnitt 4.3.1) und vom Tab „Config“ von `admin
 | `acme_port` | integer | `5580` | `--acme-port` - der lokale Port, an den sich `scs-acme-server` selbst bindet. |
 | `acme_nonce_ttl_seconds` | integer | `3600` | Wie lange eine ausgegebene, aber unbenutzte ACME-Nonce (Abschnitt 3.6 von `TECHNICAL_REFERENCE.de.md`) gültig bleibt. Dafür gibt es kein Feld in `init`/`admintui` - bearbeiten Sie die Datei manuell. |
 | `acme_order_ttl_days` | integer | `7` | Wie lange eine Order im Status `pending`/`processing` verbleiben darf, bevor der Bereinigungsdurchlauf (Abschnitt 4.6, Punkt 4) sie invalidiert und ihre Verarbeitungssperre freigibt. Nur manuell bearbeitbar. |
-| `acme_finalize_retry_after_seconds` | integer | `300` | Der `Retry-After`-Wert, der in einer `finalize`-Antwort gesendet wird, solange die Order noch im Status `processing` ist (Abschnitt 2.7.2 von `TECHNICAL_REFERENCE.de.md`) - also ungefähr, wie oft ein ACME-Client voraussichtlich abfragt. Nur manuell bearbeitbar. |
+| `acme_finalize_retry_after_seconds` | integer | `15` | Der `Retry-After`-Wert, der in einer `finalize`-Antwort gesendet wird, solange die Order noch im Status `processing` ist (Abschnitt 2.7.2 von `TECHNICAL_REFERENCE.de.md`) - also ungefähr, wie oft ein ACME-Client voraussichtlich abfragt. Bewusst kurz, damit Clients deutlich innerhalb ihres eigenen `finalize`-Timeouts (certbot: 90 Sekunden) erneut abfragen. Nur manuell bearbeitbar. |
 | `acme_max_issuance_attempts` | integer | `20` | Wie viele fehlgeschlagene Ausstellungsversuche von `crtrequest.py` (Abschnitt 6.3/9.10) eine Order toleriert, bevor sie invalidiert und ihre Sperre freigegeben wird, mit begrenztem exponentiellem Backoff zwischen den Versuchen. Nur manuell bearbeitbar. |
+| `acme_trigger_crtrequest_on_finalize` | boolean | `true` | Startet direkt nach jedem erfolgreichen `finalize` einen Durchlauf von `crtrequest.py`, statt auf den nächsten geplanten Durchlauf zu warten: `scs-acme-server` schreibt `<data_dir>/crtrequest.trigger` neu, das `sslcrtsrv-crtrequest.path` überwacht (Abschnitte 4.4/9.10). Ohne aktivierte Path-Unit wirkungslos (die Pakete aktivieren sie); der geplante Durchlauf bleibt für Erneuerungen, Bereinigung und Wiederholungen nötig. Mit `false` wird nur in geplanten Durchläufen ausgestellt. Nur manuell bearbeitbar. |
+| `acme_undownloaded_limit` | integer | `2` | `finalize` wird abgelehnt (`429 rateLimited`, `Retry-After: 3600`, Administrator wird über das Event `error` benachrichtigt), sobald der Account so viele Zertifikate für dasselbe FQDNs-Set, ausgestellt innerhalb von `acme_undownloaded_window_days`, nie heruntergeladen hat - das Muster eines Clients, der das Warten auf `finalize` aufgibt und mit neuem Schlüssel von vorn beginnt, was sonst pro Lauf ein Upstream-Zertifikat kostet (Abschnitt 11). `0` schaltet die Prüfung ab. Nur manuell bearbeitbar. |
+| `acme_undownloaded_window_days` | integer | `7` | Der Zeitraum, in dem `acme_undownloaded_limit` zählt (das Limit für doppelte Zertifikate bei Let's Encrypt zählt pro Woche). Nur manuell bearbeitbar. |
 | `acme_unconfirmed_account_retention_days` | integer | `30` | Wie lange ein unbestätigter ACME-Account bestehen darf, bevor der Bereinigungsdurchlauf ihn löscht (Abschnitt 4.6, Punkt 4 / Abschnitt 8.5 von `ACME_SERVER_DESIGN.md`). Nur manuell bearbeitbar. |
 | `acme_trusted_proxy_ip` | string | *(fehlt - `X-Forwarded-For` wird nie vertraut)* | Die eigene Adresse des Reverse Proxys - `X-Forwarded-For` wird sowohl für die Durchsetzung des IP-Pinnings als auch für die Quell-IP-Spalte des Access-Logs (Abschnitt 9.10) nur dann vertraut, wenn der direkte TCP-Peer eines Requests exakt dieser Adresse entspricht; andernfalls wird der Header ignoriert, unabhängig davon, was ein Client sendet. Nur manuell bearbeitbar. |
 | `acme_allowed_networks` / `acme_denied_networks` | Arrays von Strings | *(fehlt - keine Einschränkung)* | Zugriffskontrolle nach Netblock/Subnetz für den eigenen Port von `scs-acme-server`, mit derselben Syntax und Semantik wie `allowed_networks`/`denied_networks` oben (Abschnitt 9.13) - standardmäßig gegen den direkten TCP-Peer geprüft (normalerweise der Reverse Proxy selbst, nicht der echte ACME-Client), sofern nicht zusätzlich `acme_access_control_use_forwarded_ip` gesetzt ist. Nur manuell bearbeitbar. |
@@ -572,15 +596,19 @@ Wird von `scs-client init` (Abschnitt 4.3.2) geschrieben und nach einem erfolgre
 | `server_public_key` | PEM-String | *(fehlt bis nach einem erfolgreichen `register`)* | Wird automatisch hinzugefügt, sobald die Registrierung erfolgreich war; jede weitere Nachricht wird mit diesem Schlüssel verschlüsselt (Abschnitt 2.2.3 von `TECHNICAL_REFERENCE.de.md`). |
 | `data_dir` | string | `/opt/sslcrtsrv` | `--datadir`. Wird geschrieben, derzeit aber von keinem Codepfad des Clients verwendet. |
 | `notifiers` | object | *(fehlt, falls nichts konfiguriert)* | Gleiche Struktur wie das eigene `notifiers` von `server_config.json` (Abschnitt 10.2) - `name -> {"type", ...type fields}`, einschließlich `type: "email"` (mit den Feldnamen aus Abschnitt 10.1, hier ebenfalls unter einem Namen verschachtelt). **Kein Flag von `client.py init` schreibt dieses Feld** (anders als `server.py init --notifier`) - bearbeiten Sie die Datei direkt von Hand. |
-| `notification_routing` | object | *(fehlt, falls nichts konfiguriert)* | Gleiche Struktur wie das eigene `notification_routing` von `server_config.json` (Abschnitt 10.3), jedoch mit client-spezifischen Event-Namen: `client_registered`, `client_certificate_requested`, `client_certificate_retrieved`, `client_update_downloaded`, `client_update_installed` sowie das generische `error` (Abschnitt 10.3.1). Ebenfalls direkt von Hand zu bearbeiten; kein CLI-Flag schreibt es. Wird bei jedem Unterbefehl außer `init` automatisch ausgewertet (Abschnitt 6.2/10.3.1) - ist weder dieses Feld noch `notifiers` konfiguriert, wird nichts gelesen oder gesendet, dasselbe No-op-Verhalten wie bei einer unkonfigurierten `server_config.json`. |
+| `notification_routing` | object | *(fehlt, falls nichts konfiguriert)* | Gleiche Struktur wie das eigene `notification_routing` von `server_config.json` (Abschnitt 10.3), jedoch mit client-spezifischen Event-Namen: `client_registered`, `client_certificate_requested`, `client_certificate_retrieved`, `client_update_downloaded`, `client_update_installed`, `client_key_rotated` sowie das generische `error` (Abschnitt 10.3.1). Ebenfalls direkt von Hand zu bearbeiten; kein CLI-Flag schreibt es. Wird bei jedem Unterbefehl außer `init` automatisch ausgewertet (Abschnitt 6.2/10.3.1) - ist weder dieses Feld noch `notifiers` konfiguriert, wird nichts gelesen oder gesendet, dasselbe No-op-Verhalten wie bei einer unkonfigurierten `server_config.json`. |
 | `notification_rate_limit` / `notification_rate_limits` | object | Dieselben Standardwerte wie in `server_config.json` | Gleiche Struktur und Bedeutung wie die entsprechenden Felder von `server_config.json` (Abschnitt 10.7) - gilt für jede Benachrichtigung, die `client.py` sendet. Direkt von Hand zu bearbeiten; kein Flag von `client.py init` schreibt eines der beiden Felder. In der Praxis weitgehend theoretisch: Jeder Aufruf von `client.py` ist ein separater, kurzlebiger Prozess mit eigenen, leeren Rate-Limit-Zählern und sendet ohnehin höchstens eine Benachrichtigung pro Lauf (Abschnitt 10.3). |
 | `update_package` | string | *(fehlt)* | Ein wörtlicher, fest eingetragener Paketname aus dem Katalog, den `update` verwendet, wenn `--update-package` nicht angegeben ist (Abschnitt 2.2.2 von `TECHNICAL_REFERENCE.de.md` / Abschnitt 9.9) - hat Vorrang vor `update_package_base` unten. Kein Flag von `client.py init` schreibt dieses Feld; bearbeiten Sie die Datei von Hand, analog zu `notifiers` oben. |
 | `update_package_base` | string | *(fehlt)* | Wird mit dem automatisch erkannten Pakettyp dieser Installation (Abschnitt 2.2.2 von `TECHNICAL_REFERENCE.de.md`) zu `<base>-<type>` kombiniert, wenn weder `--update-package` noch `update_package` angegeben ist - z. B. `"sslcrtsrv-client"` + erkannter Typ `"deb"` -> `"sslcrtsrv-client-deb"`. Greift nur, wenn diese Installation tatsächlich einen erkennbaren Pakettyp hat (ein `.deb`-/Tarball-Build - ein Entwicklungs-Checkout per `pip install -e .` hat keinen). |
 | `update_command` | string | *(fehlt)* | Voreinstellung für `--update-command` (Abschnitt 9.9) - der Shell-Befehl, den `update` nach dem Herunterladen eines neueren Pakets ausführt, und zwar nur, wenn tatsächlich eines heruntergeladen wurde. |
+| `csr_defaults` | object | *(fehlt - `ec-256`, 12 Monate, keine Subject-Felder)* | CSR-Modus (Abschnitt 9.15): `{"key_type": ..., "key_lifetime_months": ..., "subject": {...}}`. `key_type` ist der Typ neu erzeugter Schlüssel: `ec-256`, `ec-384`, `rsa-2048`, `rsa-3072` oder `rsa-4096`. `key_lifetime_months` (1-36, Standard 12) gibt an, wie lange ein neuer Schlüssel verwendet wird, bevor der Client ihn ersetzt. `subject` enthält optionale Subject-Felder des CSR: `C`, `ST`, `L`, `O`, `OU`, `emailAddress`. Let's Encrypt ignoriert sie; kommerzielle CAs können sie verlangen. Manuell zu bearbeiten. |
+| `csr_key_dir` | string | `keys` neben `client_config.json` | Ablageort der privaten Schlüssel im CSR-Modus: `<dir>/<Schlüsselname>/<Fingerprint>.key`, Verzeichnisse `0700`, Dateien `0600`. |
+| `csr_keys` | object | *(geschrieben von `request --csr`/`rekey`)* | `name -> {"key_type", "current": <Fingerprint>, "created_at", "lifetime_months"}` - jeder lokale Schlüssel, seine aktuelle Version und seine Laufzeit. Wird von `scs-client` gepflegt; nicht bearbeiten. |
+| `csr_certificates` | object | *(geschrieben von `request --csr`/`retrieve`)* | `fqdns -> {"key_name", "active_fp", "csr_fp"}` - welchen lokalen Schlüssel ein Zertifikat im CSR-Modus verwendet, zu welcher Schlüsselversion das installierte Zertifikat gehört und zu welcher der beim Server gespeicherte CSR. Wird von `scs-client` gepflegt; nicht bearbeiten. |
 
 ### 5.3. Konfiguration für Zertifikats-Requests (crtrequest_config.json)
 
-Wird von keinem `init`-Befehl erzeugt - kopieren Sie `src/crtrequest_config.json.dist` nach `/etc/sslcrtsrv/crtrequest_config.json` (Modus `0600`) und tragen Sie die echten Werte von Hand ein. Wird nur von `crtrequest.py` gelesen; der Client und der Hauptprozess des Servers greifen nie darauf zu.
+Wird von keinem `init`-Befehl erzeugt - kopieren Sie `src/crtrequest_config.json.dist` nach `/etc/sslcrtsrv/crtrequest_config.json`, mit Eigentümer `sslcrtsrv-issuer` und Modus `0600` (`sudo chown sslcrtsrv-issuer: ... && sudo chmod 0600 ...`; das Paket setzt dies bei jedem Upgrade), und tragen Sie die echten Werte von Hand ein. Wird nur von `crtrequest.py` gelesen, das als `sslcrtsrv-issuer` läuft (Abschnitt 6.5); der Client und die Server-Prozesse greifen nie darauf zu.
 
 | Feld | Typ | Hinweise |
 |---|---|---|
@@ -588,7 +616,7 @@ Wird von keinem `init`-Befehl erzeugt - kopieren Sie `src/crtrequest_config.json
 | `DNS_PROVIDER_CONFIG.PDNS_ServerId` | string | PowerDNS-Server-ID (typischerweise `localhost`). |
 | `DNS_PROVIDER_CONFIG.PDNS_Token` | string | PowerDNS-API-Token - ein echtes Secret; daher wird diese Datei von Hand kopiert und ist nur für den Eigentümer zugänglich, statt an einem gruppenweit freigegebenen Ort generiert zu werden. |
 | `CHALLENGE_ALIAS` | string | Das Delegationsziel, auf das der CNAME-Eintrag jeder Domain zeigt (Abschnitt 2.5.1 von `TECHNICAL_REFERENCE.de.md`) - hier **ohne** das Präfix `_acme-challenge.`; `crtrequest.py` fügt dieses Präfix bei der Berechnung des erwarteten CNAME-Ziels selbst hinzu. |
-| `ACME_SH_PATH` | string | Bloßer Befehlsname (wird im `PATH` gesucht) oder absoluter Pfad zu `acme.sh`, falls es nicht bereits im `PATH` liegt. Standard ist der bloße Befehl `acme.sh`. |
+| `ACME_SH_PATH` | string | Bloßer Befehlsname (wird im `PATH` gesucht) oder absoluter Pfad zu `acme.sh`, falls es nicht bereits im `PATH` liegt. Standard ist der bloße Befehl `acme.sh`. Muss für `sslcrtsrv-issuer` erreichbar sein, darf also nicht in `/root` oder `/home` liegen (Abschnitt 4.5). |
 
 ### 5.4. Übersicht der Speicherorte der Konfigurationsdateien
 
@@ -646,7 +674,7 @@ Derzeit bietet die CLI keinen Befehl zum Entfernen eines Client-Pakets, Notifier
 ### 6.2. client.py (scs-client)
 
 ```
-scs-client <init|register|request|listcerts|info|retrieve|checkversion|listpackages|update> [options]
+scs-client <init|register|request|rekey|listcerts|info|retrieve|checkversion|listpackages|update> [options]
 ```
 
 Jeder Subcommand außer `init` akzeptiert `--config PATH` (Standard: `/etc/sslcrtsrv/client_config.json`). Es gibt kein `--notify`-Flag: Jeder Subcommand außer `init` versucht nach Abschluss automatisch eine Admin-Benachrichtigung, allein abhängig davon, ob die Schlüssel `notifiers`/`notification_routing` in `client_config.json` für das jeweilige Ergebnis etwas routen (Abschnitt 10.3/10.3.1) - ist keiner der beiden Schlüssel konfiguriert, wird nichts gelesen oder gesendet.
@@ -655,15 +683,18 @@ Jeder Subcommand außer `init` akzeptiert `--config PATH` (Standard: `/etc/sslcr
 |---|---|---|---|---|
 | `init` | - | `--client-id`, `--server-host` (Standard `localhost`), `--server-port` (Standard `5514`), `--datadir`, `--registration-secret` (wird abgefragt, falls nicht angegeben), `--config` | Erstellt `client_config.json` und das Identitäts-Schlüsselpaar des Clients. | *(keine - nie eingebunden)* |
 | `register` | - | `--config` | Registrierung beim Server (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.4.1). | `client_registered` bei Erfolg |
-| `request` | `domains` (eine oder mehrere, durch Leerzeichen oder Komma getrennt) | `--config` | Meldet Interesse an einem neuen FQDNs-Set an (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.4.2). | `client_certificate_requested` bei Erfolg |
+| `request` | `domains` (eine oder mehrere, durch Leerzeichen oder Komma getrennt) | `--csr`, `--key-name NAME`, `--key-type TYP`, `--key-lifetime MONATE`, `--config` | Meldet Interesse an einem neuen FQDNs-Set an (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.4.2). Mit `--csr` (impliziert durch `--key-name`/`--key-type`/`--key-lifetime`) behält der Client den privaten Schlüssel und sendet stattdessen einen CSR (Abschnitt 9.15). `--key-name` wählt den lokalen Schlüssel (Standard `default`, von allen Zertifikaten gemeinsam genutzt), `--key-type` den Typ eines neu erzeugten Schlüssels, `--key-lifetime` die Laufzeit des Schlüssels (1-36 Monate). | `client_certificate_requested` bei Erfolg |
+| `rekey` | - | `--key-name NAME` \| `--all`, `--key-type TYP`, `--key-lifetime MONATE`, `--at-renewal`, `--config` | CSR-Modus: erzeugt einen neuen Schlüssel für `NAME` (Standard `default`) oder für jeden lokalen Schlüssel, startet dessen Laufzeit neu und sendet für jedes Zertifikat, das ihn verwendet, einen neuen CSR. Der Server stellt sofort neu aus; mit `--at-renewal` bei der nächsten planmäßigen Erneuerung des jeweiligen Zertifikats (Abschnitt 9.15). | `client_key_rotated` bei Erfolg |
 | `listcerts` | - | `--config` | Listet jedes FQDNs-Set auf, für das dieser Client aktuell autorisiert ist (`status=1`). | *(nur lesend - nur `error`)* |
 | `info` | `fqdns` (eines oder mehrere) | `--config` | Ruft (nur lesend) Metadaten zu einem bereits autorisierten, bereits ausgestellten Zertifikat ab. | *(nur lesend - nur `error`)* |
-| `retrieve` | `fqdns` (eines oder mehrere) | `--key`, `--cert`, `--intermediate`, `--combined`, `--all`, `--exec`, `--config` | Ruft Zertifikatsdaten ab und speichert sie (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.4.4). Beendet sich speziell mit `10`, wenn eine vorhandene, noch gültige Datei unverändert gelassen statt überschrieben wurde - dies gilt nicht als Fehler und löst auch keine Erfolgs-Benachrichtigung aus (Abschnitt 10.3.1). | `client_certificate_retrieved` nur, wenn tatsächlich eine Datei geschrieben/ersetzt wurde |
+| `retrieve` | `fqdns` (eines oder mehrere) | `--key`, `--cert`, `--intermediate`, `--combined`, `--all`, `--exec`, `--service-check HOST:PORT[/PROTO]`, `--service-timeout SEKUNDEN`, `--service-sni NAME`, `--config` | Ruft Zertifikatsdaten ab und speichert sie (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.4.4). Beendet sich speziell mit `10`, wenn eine vorhandene, noch gültige Datei unverändert gelassen statt überschrieben wurde - dies gilt nicht als Fehler und löst auch keine Erfolgs-Benachrichtigung aus (Abschnitt 10.3.1). Im CSR-Modus ersetzt er zuvor clientseitige Schlüssel, deren Laufzeit abgelaufen ist (Abschnitt 9.15). Mit `--service-check` wird das neue Zertifikat am laufenden Dienst geprüft und zurückgenommen, wenn er es nicht ausliefert - Exit `11`/`12` (Abschnitt 9.16). | `client_certificate_retrieved` nur, wenn tatsächlich eine Datei geschrieben/ersetzt wurde |
 | `checkversion` | - | `--config` | Vergleicht die Version dieses Clients mit der des Servers (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.2.3). Exit-Code `0`, wenn sie übereinstimmen oder dieser Client neuer ist, `1`, wenn der Server neuer ist. | *(nur lesend - nur `error`, einschließlich des Falls „server is newer“)* |
 | `listpackages` | - | `--config` | Ruft den `/client-packages`-Katalog des Servers ab und gibt ihn aus (Name/Version/Beschreibung) - kein Download, nur eine Übersicht (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.2.2 / Abschnitt 9.9). | *(nur lesend - nur `error`)* |
 | `update` | - | `--update-package NAME`, `--update-command CMD`, `--config` | Selbst-Update (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.2.2 / Abschnitt 9.9). Keines der beiden Flags ist mehr erforderlich - siehe die Auflösungsreihenfolge in `TECHNICAL_REFERENCE.de.md`, Abschnitt 2.2.2. | `client_update_downloaded` (heruntergeladen, nicht installiert) oder `client_update_installed` (heruntergeladen und installiert); keines, wenn bereits aktuell |
 
 Der Fehlerpfad jedes Subcommands (jeder Exit-Code außer `0` bzw. `10` bei `retrieve`) löst unabhängig von der obigen Tabelle das generische `error`-Event aus.
+
+`listcerts` und `info` zeigen zusätzlich, wo der private Schlüssel eines Zertifikats liegt (`server` oder `client`).
 
 Die Positionsargumente von `request`/`info`/`retrieve` akzeptieren entweder ein einzelnes kommagetrenntes Argument (`www.example.com,mail.example.com`) oder mehrere separate Argumente (`www.example.com mail.example.com`) - beides wird vor dem Senden zum selben kommagetrennten FQDNs-String zusammengefügt.
 
@@ -677,7 +708,7 @@ Ohne Subcommand aufgerufen, gibt das Tool die Hilfe aus und beendet sich mit `1`
 
 | Subcommand | Positionsargumente | Optionen | Zweck |
 |---|---|---|---|
-| `list` | - | `--requested` (nur ausstehende/nicht ausgestellte), `--clients` (zeigt zusätzlich, welche Clients Zugriff haben) | Das Zertifikatsinventar (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.4). |
+| `list` | - | `--requested` (nur ausstehende/nicht ausgestellte), `--clients` (zeigt zusätzlich, welche Clients Zugriff haben) | Das Zertifikatsinventar (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.4), einschließlich des Erneuerungszeitpunkts („Renew at“, Abschnitt 9.3). |
 | `addlocal` | `key_file cert_file [intermediate_file]` | - | Fügt ein Zertifikat aus vorhandenen PEM-Dateien hinzu - ohne Beteiligung von `acme.sh` (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.4.3). Die FQDNs werden aus dem Zertifikat selbst ausgelesen. |
 | `update` | `key_file cert_file [intermediate_file]` | - | Ersetzt die Dateien eines vorhandenen Zertifikats an Ort und Stelle, wobei alle Verweise darauf (Client-Berechtigungen) erhalten bleiben. |
 | `delete` | `identifier` (FQDNs oder Datenbank-Zeilen-ID) | - | Löscht ein Zertifikat und sein `acme.sh`-Arbeitsverzeichnis nach einer interaktiven Ja/Nein-Bestätigung (es gelten die Hinweise zur Bereinigung in `TECHNICAL_REFERENCE.de.md`, Abschnitt 2.3.3). |
@@ -721,7 +752,11 @@ Ohne Subcommand aufgerufen, listet das Tool unbestätigte Client-Registrierungen
 scs-crtrequest [options]
 ```
 
-Keine Subcommands - das Verhalten wird vollständig über Flags gesteuert. Das Tool wird typischerweise unbeaufsichtigt (z. B. per Cron) ohne `--cert-name` ausgeführt und verarbeitet dabei alle freigegebenen Zertifikate in einem Durchlauf.
+Keine Subcommands - das Verhalten wird vollständig über Flags gesteuert. Das Tool wird typischerweise unbeaufsichtigt (über `sslcrtsrv-crtrequest.timer` oder per Cron) ohne `--cert-name` ausgeführt und verarbeitet dabei alle für einen traditionellen Client freigegebenen Zertifikate in einem Durchlauf (Freigaben eines ACME-Accounts werden übersprungen - dessen Zertifikate werden aus den CSRs ausgestellt, die sein eigener Client sendet).
+
+**Läuft als `sslcrtsrv-issuer`.** Als root gestartet (eine Cron-Zeile, `admintui` über `sudo`), wechselt es vor allem anderen zu diesem Benutzer, sodass Zertifikatsverzeichnisse, `crtrequest.log` und das Datenbank-Journal nie mit root als Eigentümer angelegt werden. Ohne diesen Benutzer (z. B. bei einer Tarball-Installation) läuft es weiter als root und protokolliert eine Warnung.
+
+**Immer nur ein Durchlauf.** Eine Sperre (`<data_dir>/crtrequest.lock`) verhindert überlappende Durchläufe. Ein Batch-Durchlauf (ohne `--cert-name`), der einen laufenden Durchlauf vorfindet, wird mit Exit-Code `0` übersprungen - der laufende Durchlauf erledigt die Arbeit bereits. Ein Lauf mit `--cert-name` oder `--force-dns-refresh`, z. B. „Issue now“ in `admintui`, wartet bis zu 10 Minuten und schlägt danach fehl mit `Another crtrequest.py pass is still running after 10 minutes - try again later.` `--check-dns-only` liest nur und wartet nie.
 
 | Option | Bedeutung |
 |---|---|
@@ -814,7 +849,7 @@ Dieser Tab ist eine reine UI-Erleichterung - alles, was er tut, ist eine direkte
 
 ### 7.3. Tab „Certificates“
 
-Jedes Zertifikat, das tatsächlich in der Datenbank existiert (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.4), mit einer Filterleiste (All / Expiring soon / Expired) und einer ein- und ausblendbaren Spalte „Clients“, die zeigt, welche Clients auf das jeweilige Zertifikat Zugriff haben. Ein Klick auf den Spaltenkopf „FQDN“, „Last update“ oder „Provider“ sortiert nach dieser Spalte (aufsteigend); ein erneuter Klick auf denselben Spaltenkopf kehrt die Reihenfolge um. Bei einem Multi-Domain-/SAN-Zertifikat sortiert „FQDN“ nach der vollständigen, durch Leerzeichen getrennten Namensliste als einem einzigen String, nicht nach einzelnen Namen.
+Jedes Zertifikat, das tatsächlich in der Datenbank existiert (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.4), mit einer Filterleiste (All / Expiring soon / Expired) und einer ein- und ausblendbaren Spalte „Clients“, die zeigt, welche Clients auf das jeweilige Zertifikat Zugriff haben. „Renew at“ zeigt, wann `crtrequest.py` das Zertifikat erneuert (Abschnitt 9.3). Ein Klick auf den Spaltenkopf „FQDN“, „Last update“ oder „Provider“ sortiert nach dieser Spalte (aufsteigend); ein erneuter Klick auf denselben Spaltenkopf kehrt die Reihenfolge um. Bei einem Multi-Domain-/SAN-Zertifikat sortiert „FQDN“ nach der vollständigen, durch Leerzeichen getrennten Namensliste als einem einzigen String, nicht nach einzelnen Namen.
 
 Ein Suchfeld links neben den Filter-Buttons (mit `Ctrl+F` per Tastatur direkt erreichbar) schränkt die Tabelle schon während der Eingabe ein und filtert „FQDN“ per einfacher Teilstring-Suche - ohne Beachtung der Groß-/Kleinschreibung, ohne Wildcards oder reguläre Ausdrücke. Es lässt sich mit der Filterleiste und einer aktiven Sortierung kombinieren.
 
@@ -901,24 +936,28 @@ Wie beim Tab „Config“ werden Änderungen hier erst beim nächsten Neustart d
 
 #### 8.1.1. /etc/sslcrtsrv
 
-Konfiguration und Schlüssel (Abschnitt 5.4). Standardmäßig nur für den Eigentümer zugänglich (`0600`/`0700`); `server_config.json` und das Schlüsselpaar für die DB-Verschlüsselung verwenden stattdessen den weiter gefassten, mit der Gruppe geteilten Modus (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.3.5).
+Konfiguration und Schlüssel (Abschnitt 5.4). Auf einem Server gehört das Verzeichnis selbst `sslcrtsrv:sslcrtsrv` und hat den Modus `2750`: setgid, sodass Dateien, die `root` dort anlegt (`sudo scs-server init`), die Gruppe `sslcrtsrv` erben (Abschnitt 2.3.5 in `TECHNICAL_REFERENCE.de.md`).
 
-| Datei | Inhalt |
-|---|---|
-| `server_config.json` | Server-Identität, Netzwerk- und Feature-Einstellungen (Abschnitt 5.1) |
-| `client_config.json` | Client-Identität und Server-Adresse (Abschnitt 5.2) - nur auf Client-Hosts vorhanden |
-| `crtrequest_config.json` | Zugangsdaten für den DNS-Provider und `CHALLENGE_ALIAS` (Abschnitt 5.3) - nur dort vorhanden, wo `crtrequest.py` läuft |
-| `db_encryption_private.pem` / `db_encryption_public.pem` | Das Schlüsselpaar für die DB-Verschlüsselung (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.3.3) |
+| Datei | Inhalt | Eigentümer, Modus |
+|---|---|---|
+| `server_config.json` | Server-Identität, Netzwerk- und Feature-Einstellungen (Abschnitt 5.1) | Gruppe `sslcrtsrv`, `0660` |
+| `client_config.json` | Client-Identität und Server-Adresse (Abschnitt 5.2) - nur auf Client-Hosts vorhanden | nur Eigentümer, `0600` |
+| `crtrequest_config.json` | Zugangsdaten für den DNS-Provider und `CHALLENGE_ALIAS` (Abschnitt 5.3) - nur dort vorhanden, wo `crtrequest.py` läuft | `sslcrtsrv-issuer`, `0600` |
+| `db_encryption_private.pem` | Privater Schlüssel für die DB-Verschlüsselung (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.3.3) - nur die Server-Prozesse entschlüsseln | `sslcrtsrv`, `0600` |
+| `db_encryption_public.pem` | Öffentlicher Schlüssel für die DB-Verschlüsselung - nicht vertraulich | `sslcrtsrv`, `0644` |
 
 #### 8.1.2. /opt/sslcrtsrv
 
-Laufzeitdaten.
+Laufzeitdaten. Das Verzeichnis gehört `sslcrtsrv:sslcrtsrv` und hat den Modus `2770` - für die Gruppe beschreibbar, weil `sslcrtsrv-issuer` (Mitglied der Gruppe `sslcrtsrv`) hier das Datenbank-Journal und die Sperrdatei schreibt.
 
-| Pfad | Inhalt |
-|---|---|
-| `keysrv.db` | Die Datenbank, sofern das sqlite-Backend verwendet wird (Standard - `TECHNICAL_REFERENCE.de.md`, Abschnitt 3.5) |
-| `certs/` | Basisverzeichnis für die Arbeitsverzeichnisse der einzelnen Zertifikate (`cert_home_dir`, Abschnitt 5.1) |
-| `cltpkg/` | Basisverzeichnis für alle Dateien, die der Server-Prozess per HTTP-Request bereitstellen soll |
+| Pfad | Inhalt | Eigentümer, Modus |
+|---|---|---|
+| `keysrv.db` | Die Datenbank, sofern das sqlite-Backend verwendet wird (Standard - `TECHNICAL_REFERENCE.de.md`, Abschnitt 3.5) | Gruppe `sslcrtsrv`, `0660` |
+| `logs/` | Die Logdateien aller Tools (Abschnitt 10.6); `crtrequest.log` gehört `sslcrtsrv-issuer` | `sslcrtsrv:sslcrtsrv`, `2770` |
+| `certs/` | Basisverzeichnis für die Arbeitsverzeichnisse der einzelnen Zertifikate (`cert_home_dir`, Abschnitt 5.1) - nur `crtrequest.py` verwendet es | `sslcrtsrv-issuer`, `0700` |
+| `cltpkg/` | Basisverzeichnis für alle Dateien, die der Server-Prozess per HTTP-Request bereitstellen soll | lesbar für `sslcrtsrv` |
+| `crtrequest.lock` | Die Sperre von `crtrequest.py` (Abschnitt 6.5) | Gruppe `sslcrtsrv`, `0660` |
+| `crtrequest.trigger` | Wird nach einem ACME-`finalize` neu geschrieben, um einen Durchlauf zu starten (Abschnitte 4.4/9.10) | `sslcrtsrv`, `0660` |
 
 #### 8.1.3. acme.sh-Arbeitsverzeichnisse pro Zertifikat
 
@@ -930,11 +969,22 @@ Jedes Zertifikat erhält ein eigenes Verzeichnis, `cert_home_dir/cert-<id>` (wob
 | `ssl.key` | Sein privater Schlüssel |
 | `intermed.cer` | Das Intermediate-Zertifikat der CA |
 
+`crtrequest.py` liest außerdem die Domain-Konfiguration von `acme.sh` (`<domain>[_ecc]/<domain>.conf`) für den Erneuerungszeitpunkt (`Le_NextRenewTime`) und die Directory-URL der CA (`Le_API`), Abschnitt 9.3.
+
 Diese drei Dateien werden unmittelbar nach einer erfolgreichen Ausstellung in die Datenbank eingelesen (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.4.3); danach liest sie nichts mehr von der Festplatte. `acme.sh` selbst liest und überschreibt sie bei der nächsten Erneuerung im Rahmen seines normalen Betriebs mit demselben `--home`. Das manuelle Hinzufügen, Bearbeiten oder Entfernen von Inhalten in einem `cert-<id>`-Verzeichnis wird nicht unterstützt - lassen Sie diese Verzeichnisse vollständig unangetastet und überlassen Sie ihre Verwaltung `crtrequest.py`/`acme.sh`.
+
+Zertifikate, die aus einem CSR ausgestellt werden, erhalten ein eigenes Home neben `cert-<id>`, weil acme.sh statt eines übergebenen CSR einen gespeicherten Domain-Schlüssel signiert, sobald das Home einen solchen enthält:
+
+| Verzeichnis | Verwendet für |
+|---|---|
+| `cert-<id>-acme-a<Account-ID>` | ACME-Server-Orders dieses Accounts (Abschnitt 9.10) |
+| `cert-<id>-c<Client-DB-ID>` | Zertifikate dieses Clients im CSR-Modus (Abschnitt 9.15) |
+
+Sie enthalten keinen privaten Schlüssel des Zertifikats. `crtrequest.py` entfernt ein solches Verzeichnis, sobald sein Client bzw. Account keine CSR-Relation zu diesem Zertifikat mehr hat; `scs-crtmanager delete` entfernt sie zusammen mit `cert-<id>`.
 
 ### 8.2. Datenbankschema
 
-Die vollständige Schema-Referenz Tabelle für Tabelle (`clients`, `certificates`, `client_certificate_relations`, `used_nonces`, die Details zu den austauschbaren Backends und die ACME-Tabellen) wurde nach `TECHNICAL_REFERENCE.de.md`, Abschnitt 3 verschoben.
+Die vollständige Schema-Referenz Tabelle für Tabelle (`clients`, `certificates`, `client_certificate_relations`, `used_nonces`, die Details zu den austauschbaren Backends und die ACME-Tabellen) wurde nach `TECHNICAL_REFERENCE.de.md`, Abschnitt 3 verschoben. Der CSR-Modus (Abschnitt 9.15) speichert CSR und ausgestelltes Zertifikat pro Client in `client_certificate_relations`; vor 1.0.2 angelegte Datenbanken benötigen `scs-dbmigrate upgrade-schema` (Abschnitt 6.8).
 
 ---
 
@@ -962,12 +1012,22 @@ Der Tab „Onboarding“ fasst die Schritte 1-2 in einem Dialog zusammen, wenn e
 
 ### 9.3. Zertifikate erneuern
 
-`crtrequest.py` ohne `--cert-name` erneuert jedes freigegebene Zertifikat, das innerhalb der nächsten 14 Tage abläuft (Abschnitt 2.4.5 in `TECHNICAL_REFERENCE.de.md`) - **nichts führt dies automatisch aus**; keiner der beiden Paketierungswege installiert einen Cronjob oder systemd-Timer. Richten Sie einen solchen ein, z. B.:
+`crtrequest.py` ohne `--cert-name` erneuert jedes freigegebene Zertifikat, sobald es fällig ist (siehe unten, Abschnitt 2.4.5 in `TECHNICAL_REFERENCE.de.md`), und stellt freigegebene Anforderungen aus - **planen Sie es ein**; bis dahin führt es nichts aus. Der paketierte Weg ist der mitgelieferte Timer (Abschnitt 4.4), der alle 10 Minuten einen Durchlauf als `sslcrtsrv-issuer` startet:
 
 ```
-# /etc/cron.d/sslcrtsrv - daily renewal check
-0 3 * * * root scs-crtrequest --notify
+sudo systemctl enable --now sslcrtsrv-crtrequest.timer
 ```
+
+Ohne systemd (z. B. bei einer Tarball-Installation) erledigt eine Cron-Zeile dasselbe - `crtrequest.py` wechselt von root selbst zu `sslcrtsrv-issuer`, wenn dieser Benutzer existiert (Abschnitt 6.5):
+
+```
+# /etc/cron.d/sslcrtsrv - renewal check every 10 minutes
+*/10 * * * * root scs-crtrequest --notify
+```
+
+Ein Durchlauf, bei dem nichts fällig ist, ist günstig, und die Sperre (Abschnitt 6.5) verhindert, dass sich ein langsamer Durchlauf mit dem nächsten überschneidet - ein kurzes Intervall ist also unproblematisch.
+
+**Wann ein Zertifikat fällig ist:** zu dem Erneuerungszeitpunkt, den die CA per ACME Renewal Information (ARI, RFC 9773) vorschlägt, oder 14 Tage vor Ablauf - je nachdem, was früher eintritt. `acme.sh` wählt den ARI-Zeitpunkt bei der Ausstellung; `crtrequest.py` übernimmt ihn aus dem Zustand von `acme.sh` und fragt die CA etwa einmal täglich erneut, sodass auch eine von der CA vorgezogene Erneuerung (z. B. vor einer Massensperrung) berücksichtigt wird. Bei Let's Encrypt bedeutet das meist eine Erneuerung nach etwa zwei Dritteln der Laufzeit. Ohne ARI (die CA bietet es nicht an) gilt der eigene Zeitplan von `acme.sh`; ohne jeglichen `acme.sh`-Zustand für das Zertifikat allein die 14-Tage-Regel. Die Spalte „Renew at“ von `scs-crtmanager list` und im Certificates-Tab von admintui zeigt das Datum, gekennzeichnet mit `(ARI)` oder `(14d)`.
 
 Die DNS-Delegation wird standardmäßig vor jedem Zertifikat geprüft (Abschnitt 2.5.2 in `TECHNICAL_REFERENCE.de.md`) - ein unbeaufsichtigter Job benötigt also kein Flag, um dieses Sicherheitsnetz zu erhalten; es kostet ein paar DNS-Lookups pro Zertifikat und macht aus einer DNS-Fehlkonfiguration einen klar protokollierten Skip statt eines verwirrenden `acme.sh`-Fehlers. Fügen Sie `--no-check-dns` nur hinzu, wenn dies tatsächlich nicht gewünscht ist (z. B. wenn `dig` nicht installiert ist). Um nur ein einzelnes Zertifikat sofort zu erneuern (oder auszustellen), statt auf den Zeitplan zu warten, verwenden Sie `--cert-name` oder „Issue now“ in `admintui` (Tabs „Certificates“/„Requests“).
 
@@ -1033,15 +1093,17 @@ Dies ist das Gegenstück zu den Abschnitten 9.1-9.2 auf Ebene des ACME-Protokoll
    ```
 
    Die `client-id` ist hier die numerische Datenbank-ID oder der Bezeichner der Form `acme:<thumbprint>`, den `cltmanager.py listall` anzeigt - nichts, was dem ACME-Client selbst bekannt ist.
-3. **Der ACME-Client erstellt eine Order** (`new-order`, z. B. `certbot certonly --standalone -d www.example.com`, ausgerichtet auf die Directory-URL dieses Servers, oder der Aufruf im DNS-01-Stil, den seine eigene Dokumentation beschreibt - aus Sicht dieses Servers zählen nur die angeforderten Identifier, nicht welchen Challenge-Typ der Client zu verwenden glaubt).
+3. **Der ACME-Client erstellt eine Order** (`new-order`, z. B. `certbot certonly --standalone -d www.example.com`, ausgerichtet auf die Directory-URL dieses Servers, oder der Aufruf im DNS-01-Stil, den seine eigene Dokumentation beschreibt - aus Sicht dieses Servers zählen nur die angeforderten Identifier, nicht welchen Challenge-Typ der Client zu verwenden glaubt). Bis zur Freigabe bricht der Client meist ab (er kennt den Challenge-Typ dieses Servers nicht) und versucht es später erneut; jeder neue Versuch erhält dieselbe offene Order zurück, keine neue.
 4. **Geben Sie sie frei**, genau wie einen traditionellen Zertifikats-Request (Abschnitt 2.4.2 in `TECHNICAL_REFERENCE.de.md` / Abschnitt 9.2):
 
    ```
    sudo scs-cltmanager assign <client-id> <fqdns>
    ```
 
-   Nach der Freigabe ist der `finalize`-Aufruf des ACME-Clients (mit dem er seinen CSR übermittelt) erfolgreich, und die Order wird beim nächsten geplanten Durchlauf von `crtrequest.py` berücksichtigt (Abschnitt 2.4.3 in `TECHNICAL_REFERENCE.de.md` / Abschnitt 6.3) - ein separater ACME-spezifischer Cronjob ist nicht nötig; der bestehende (Abschnitt 9.3) arbeitet im selben Lauf nun auch `acme_orders` ab, abgesichert durch `acme_enabled`.
+   Nach der Freigabe ist der `finalize`-Aufruf des ACME-Clients (mit dem er seinen CSR übermittelt) erfolgreich, und die Order wird beim nächsten geplanten Durchlauf von `crtrequest.py` berücksichtigt (Abschnitt 2.4.3 in `TECHNICAL_REFERENCE.de.md` / Abschnitt 6.3) - ein separater ACME-spezifischer Job ist nicht nötig; der geplante Durchlauf (Abschnitt 9.3) arbeitet im selben Lauf auch `acme_orders` ab, abgesichert durch `acme_enabled`. Standardmäßig startet `acme_trigger_crtrequest_on_finalize` (Abschnitt 5.1) direkt nach `finalize` über `sslcrtsrv-crtrequest.path` (Abschnitt 4.4) einen Durchlauf, sodass die Ausstellung meist innerhalb von Sekunden abgeschlossen ist; mit `false` wartet die Order auf den nächsten geplanten Durchlauf.
 5. **Der ACME-Client fragt den Status ab und lädt** das Zertifikat selbst herunter, sobald die Ausstellung abgeschlossen ist - auf Seite dieses Servers ist nichts weiter zu tun. `cltmanager.py list <client-id>` (oder `listall`) zeigt den Account und seine Berechtigungen genauso an wie bei einem traditionellen Client.
+
+**Zeitpunkt der Erneuerung:** Das Directory kündigt `renewalInfo` an (ACME Renewal Information, RFC 9773). ACME-Clients, die das unterstützen (`acme.sh`, `certbot`, viele Appliances), fragen `scs-acme-server`, wann jedes Zertifikat zu erneuern ist, und erhalten das von der Upstream-CA dafür vorgeschlagene Fenster, das `crtrequest.py` einmal täglich abruft (Abschnitt 9.3); solange keines vorliegt, zwei Drittel bis drei Viertel der Laufzeit. Die Erneuerungs-Order des Clients nennt das ersetzte Zertifikat (`replaces`), was der Server prüft und speichert.
 
 **Widerrufen oder Löschen eines ACME-Accounts** erfolgt mit genau denselben Befehlen wie bei einem traditionellen Client (Abschnitt 9.8) - `cltmanager.py revoke <client-id>` hebt die Bestätigung auf, `cltmanager.py delete <client-id>` entfernt den Account vollständig, wobei zuvor kaskadierend seine Orders/Zertifikate/Locks gelöscht werden (Abschnitt 3.6 in `TECHNICAL_REFERENCE.de.md`). Es gibt keine ACME-spezifische Variante von `revoke`/`delete`, und es wird auch keine benötigt.
 
@@ -1271,7 +1333,7 @@ FortiOS verteilt das ACME-Enrollment auf zwei getrennte CLI-Konfigurationsbäume
    sudo scs-cltmanager assign <client-id> <fqdns>
    ```
 
-4. **Überprüfen**: Der nächste `finalize`- bzw. Erneuerungsversuch der FortiGate gelingt, sobald der nächste geplante Durchlauf von `crtrequest.py` (Abschnitt 9.3) die nun freigegebene Order übernimmt.
+4. **Überprüfen**: Der nächste `finalize`- bzw. Erneuerungsversuch der FortiGate gelingt, sobald der nächste geplante Durchlauf von `crtrequest.py` (Abschnitt 9.3) die nun freigegebene Order übernimmt - oder direkt nach diesem `finalize`, wenn der sofortige Auslöser aus Abschnitt 9.10 aktiviert ist.
 
 ---
 
@@ -1347,7 +1409,81 @@ Beide mitgelieferten Units (`sslcrtsrv-server.service`, `sslcrtsrv-acme-server.s
 | `ReadWritePaths=/opt/sslcrtsrv /etc/sslcrtsrv` | Die beiden Pfade, in die dieser Prozess tatsächlich schreiben muss - siehe den Hinweis unten, falls Sie einen davon verlagert haben. |
 | `CapabilityBoundingSet=` | Überhaupt keine Linux-Capabilities - keiner der beiden Prozesse benötigt jemals eine (beide binden unprivilegierte Ports). |
 
+`sslcrtsrv-crtrequest.service` (Abschnitt 4.4) läuft stattdessen als `sslcrtsrv-issuer`, mit nur `ReadWritePaths=/opt/sslcrtsrv` - es schreibt nie nach `/etc/sslcrtsrv` - und diesen zusätzlichen Direktiven:
+
+| Direktive | Wirkung |
+|---|---|
+| `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK` | Nur IP-Sockets (DNS-API, CA, `dig`), lokale Sockets (Syslog) und Netlink (Interface-Abfrage von `dig`). |
+| `ProtectKernelTunables=true`, `ProtectKernelModules=true`, `ProtectControlGroups=true` | Keine Änderungen an Kernel-Einstellungen, Modulen oder Control Groups. |
+| `LockPersonality=true`, `RestrictSUIDSGID=true` | Kein Wechsel der Ausführungsdomäne und kein Anlegen von setuid-/setgid-Dateien. |
+| `UMask=0007` | Angelegte Dateien bleiben für die gemeinsame Datenbank und das Log-Verzeichnis für die Gruppe beschreibbar. |
+
+`systemd-analyze security sslcrtsrv-crtrequest.service` bewertet das Ergebnis.
+
 **Wenn Sie `data_dir`/`cert_home_dir`/`--config` von ihren Standardorten wegverlagert haben** (Abschnitt 5.1), muss auch der neue Ort zu `ReadWritePaths` hinzugefügt werden, da `ProtectSystem=strict` ihn sonst schreibgeschützt macht und Start bzw. Schreibvorgänge fehlschlagen - wie genau, beschreibt der Hinweis in Abschnitt 4.4 (ein Drop-in per `systemctl edit`, keine Bearbeitung der paketierten Unit-Datei). Führen Sie `systemd-analyze security sslcrtsrv-server`/`sslcrtsrv-acme-server` aus, um den resultierenden Exposure-Score zu sehen.
+
+### 9.15. Private Schlüssel beim Client (CSR-Modus)
+
+Standardmäßig erzeugt der Server den privaten Schlüssel jedes Zertifikats, speichert ihn verschlüsselt und gibt ihn an jeden für dieses Zertifikat autorisierten Client aus. Im CSR-Modus erzeugt und behält der Client den Schlüssel; der Server sieht nur einen CSR und das ausgestellte Zertifikat. Das ist sinnvoll, wenn der Server-Betreiber die Schlüssel nicht besitzen darf, etwa bei einem ISP, der Kunden-Hosts versorgt. Der Client wählt den Modus pro Zertifikat; der Server braucht dafür keine Konfiguration.
+
+**Zertifikat im CSR-Modus anfordern:**
+
+```
+scs-client request www.example.com,example.com --csr
+```
+
+Der Client erzeugt seinen Schlüssel `default` (Typ aus `csr_defaults.key_type`, Standard ECDSA P-256), sofern er noch nicht existiert, erstellt einen CSR für genau die angeforderten Namen mit den Subject-Feldern aus `csr_defaults.subject` (Abschnitt 5.2) und sendet ihn. Der Administrator bestätigt und weist wie gewohnt zu (Abschnitt 9.2); Anforderungsliste und Berechtigungsliste des Clients zeigen in der Spalte *Key* `client`.
+
+**Ein gemeinsamer Schlüssel oder mehrere:** Jedes Zertifikat im CSR-Modus verwendet den Schlüssel `default`, sofern `--key-name` keinen anderen nennt. Verwenden Sie getrennte Schlüssel pro Zertifikat oder pro Gruppe, z. B. `--key-name dmz`. `--key-type` gilt nur beim Erzeugen des genannten Schlüssels; ein anderer Typ als der eines bestehenden Schlüssels ist ein Fehler.
+
+**Ausstellung:** `crtrequest.py` signiert den gespeicherten CSR per `acme.sh --signcsr` in einem eigenen acme.sh-Home pro Client (Abschnitt 8.1.3) und speichert das Zertifikat in der Relation dieses Clients. Jeder Client im CSR-Modus erhält daher sein eigenes Zertifikat, auch wenn mehrere Clients dieselben Namen verwenden. Es wird wie jedes andere Zertifikat erneuert (Abschnitt 9.3), indem der gespeicherte CSR erneut signiert wird; der Schlüssel ändert sich nur durch seine Laufzeit oder `rekey` (siehe unten). Nach einem fehlgeschlagenen Versuch wartet der Batch-Lauf eine Stunde, bevor er das Zertifikat dieses Clients erneut versucht; `crtrequest.py --cert-name` und *Issue now* in admintui versuchen es sofort.
+
+**Abrufen:** `scs-client retrieve` funktioniert wie gewohnt. Der Server sendet nur Zertifikat und Kette; der Client ergänzt seinen eigenen passenden Schlüssel (`--key`, `--combined`, `--all`). Passt kein lokaler Schlüssel zum Zertifikat, wird nichts geschrieben.
+
+**Schlüssel wechseln** mit `rekey`:
+
+```
+scs-client rekey                    # Schlüssel "default"
+scs-client rekey --key-name dmz     # ein benannter Schlüssel
+scs-client rekey --all --key-type ec-384
+```
+
+Der Befehl erzeugt einen neuen Schlüssel, sendet für jedes Zertifikat, das ihn verwendet, einen neuen CSR, und der Server stellt beim nächsten Lauf neu aus. Mit `--at-renewal` behält der Server die aktuellen Zertifikate und verwendet die neuen CSRs bei der nächsten planmäßigen Erneuerung des jeweiligen Zertifikats. Der alte Schlüssel bleibt erhalten, bis `retrieve` das neue Zertifikat installiert hat; danach wird er gelöscht. `rekey` startet die Laufzeit des Schlüssels neu; `--key-lifetime` setzt eine neue.
+
+**Schlüssellaufzeit:** Jeder Schlüssel wird eine feste Anzahl Monate verwendet: `--key-lifetime` bei seiner Erzeugung, sonst `csr_defaults.key_lifetime_months`, sonst 12 (1-36). Ist sie abgelaufen, erzeugt das nächste `retrieve` einen neuen Schlüssel mit gleichem Namen, Typ und gleicher Laufzeit und sendet neue CSRs für alle Zertifikate, die ihn verwenden. Der Server verwendet sie bei der nächsten planmäßigen Erneuerung des jeweiligen Zertifikats, der Schlüssel wechselt also ohne zusätzliche Ausstellung; bis dahin bleiben alter Schlüssel und altes Zertifikat in Gebrauch. Ein CSR, den der Server nicht angenommen hat, wird beim nächsten `retrieve` erneut gesendet. `request --csr` mit einem abgelaufenen Schlüssel erzeugt ebenfalls zuerst einen neuen.
+
+**Bestehendes Zertifikat umstellen:** `request --csr` für Namen, für die der Client bereits autorisiert ist, behält die Berechtigung und stellt diesen Client auf den CSR-Modus um. Bis das erste Zertifikat im CSR-Modus ausgestellt ist, meldet `retrieve` es als noch nicht verfügbar. Andere Clients desselben Zertifikats sind nicht betroffen.
+
+**Rate Limits:** Let's Encrypt erlaubt 5 Zertifikate für dasselbe Namens-Set pro Woche. Da jeder Client im CSR-Modus sein eigenes Zertifikat erhält, können mehr als 5 Clients für ein Namens-Set nicht alle in derselben Woche ausgestellt werden; `crtrequest.py` protokolliert eine Warnung, wenn so viele Clients im CSR-Modus ein Set teilen.
+
+### 9.16. Geprüfte Installation mit Rücknahme
+
+Mit `--service-check` stellt `retrieve` sicher, dass der Dienst mit dem neuen Zertifikat tatsächlich funktioniert, und kehrt andernfalls zum bisherigen zurück:
+
+```
+scs-client retrieve www.example.com --key /etc/nginx/tls/www.key --combined /etc/nginx/tls/www.pem \
+    --exec "systemctl reload nginx" --service-check 127.0.0.1:443
+scs-client retrieve mail.example.com --all /etc/ssl/mail --exec "systemctl restart postfix dovecot" \
+    --service-check 127.0.0.1:25/smtp --service-check 127.0.0.1:465 --service-check 127.0.0.1:143/imap
+```
+
+Nur wenn ein neueres Zertifikat abgerufen wurde, und nach den üblichen Prüfungen (Schlüssel passt zum Zertifikat, Kette gültig):
+
+1. **Prüfung vor der Installation:** Jedes `--service-check`-Ziel muss einen TLS-Handshake abschließen (3 Versuche). Gelingt das bei einem nicht, wird nichts geändert und `retrieve` schlägt fehl (Exit `1`). Entfällt, wenn noch keine der Zieldateien existiert.
+2. **Sicherung:** Jede zu ersetzende Datei wird nach `<Datei>.sslcrtsrv-bak` kopiert.
+3. **Installation:** Die neuen Dateien werden geschrieben und `--exec` läuft.
+4. **Prüfung nach der Installation:** Jedes Ziel muss innerhalb von `--service-timeout` Sekunden (Standard 60) genau das neue Zertifikat präsentieren. Danach werden die Sicherungen gelöscht.
+5. **Rücknahme**, wenn ein Ziel es nicht präsentiert oder `--exec` fehlschlägt: Die Sicherungen werden zurückgelegt (vorher nicht vorhandene Dateien werden entfernt), `--exec` läuft erneut, und jedes Ziel muss das Zertifikat präsentieren, das es in Schritt 1 präsentiert hat.
+
+`HOST:PORT` verbindet direkt mit TLS; `/smtp`, `/imap`, `/pop3` oder `/ftp` verwendet zuerst STARTTLS. `--service-sni` setzt den im Handshake gesendeten Servernamen (Standard: der erste Name des Zertifikats ohne Wildcard; bei reinen Wildcard-Zertifikaten erforderlich). Das Zertifikat wird exakt verglichen, nicht gegen einen Trust Store geprüft, die Prüfung ist also unabhängig von der CA.
+
+| Exit | Bedeutung | Benachrichtigung |
+|---|---|---|
+| `0` | Neues Zertifikat installiert und ausgeliefert. | `client_certificate_retrieved` |
+| `11` | Neues Zertifikat nicht ausgeliefert; bisherige Dateien wiederhergestellt und wieder ausgeliefert. | `error`, Betreff "new certificate for ... failed the service check - previous certificate restored" |
+| `12` | Dienst funktioniert nicht, auch nach Wiederherstellung der bisherigen Dateien (oder es gab keine bisherigen Dateien). | `error`, Betreff "service at ... not working, also after restoring the previous certificate" |
+
+Die Ausgabe des Laufs, mit dem, was jedes Ziel präsentiert hat, bzw. dem Verbindungsfehler, ist der Body der Benachrichtigung. Ein späteres `retrieve` versucht es erneut, da noch das ältere Zertifikat installiert ist - bei einem dauerhaften Problem startet also jeder geplante Lauf den Dienst neu und benachrichtigt erneut. Im CSR-Modus (Abschnitt 9.15) bleibt bei einer Rücknahme der bisherige Schlüssel in Gebrauch.
 
 ---
 ## 10. Benachrichtigungen
@@ -1674,7 +1810,12 @@ Exakter Wortlaut aus dem tatsächlichen Quellcode - nützlich zum Durchsuchen vo
 | `DNS check failed for <domain>: no CNAME record found at <name> - add one pointing to <target>` | Ebenso | Der in Abschnitt 2.5.1 von `TECHNICAL_REFERENCE.de.md` beschriebene CNAME fehlt. Legen Sie ihn an und prüfen Sie erneut. |
 | `CHALLENGE_ALIAS not found in certificate request config - cannot verify DNS delegation` | Ebenso | `crtrequest_config.json` fehlt oder ist unvollständig (Abschnitt 5.3). |
 | `acme.sh reported success for <fqdns>, but no certificate file was found in <dir> - treating this as a failure` | `crtrequest.py`, normale Ausstellung | `acme.sh` hat sich mit `0` beendet, ohne tatsächlich `ssl.cer` zu erzeugen (Abschnitt 8.1.3) - führen Sie den Lauf mit `--debug-acme` erneut aus, um zu sehen, was laut `acme.sh` selbst passiert ist. |
+| `Another crtrequest.py pass is still running after 10 minutes - try again later.` | `crtrequest.py --cert-name`/`--force-dns-refresh`, „Issue now“ in `admintui` | Ein geplanter oder ausgelöster Durchlauf hat die Sperre während der gesamten Wartezeit gehalten (Abschnitt 6.5) - meist eine lange Reihe von `acme.sh`-Aufrufen. Wiederholen Sie den Vorgang, sobald er beendet ist (`journalctl -u sslcrtsrv-crtrequest` oder `crtrequest.log`). |
+| `Running as root: system user 'sslcrtsrv-issuer' doesn't exist, ...` | `crtrequest.py`, als root gestartet | Paketierte Installationen legen diesen Benutzer an (Abschnitt 4.1.1); ohne ihn läuft `crtrequest.py` weiter als root und legt Zertifikatsverzeichnisse und Logs mit root als Eigentümer an. Legen Sie den Benutzer an und setzen Sie die Eigentümer aus Abschnitt 8.1, oder führen Sie `crtrequest.py` selbst als unprivilegierten Benutzer aus. |
 | Exit-Code `10` | `client.py retrieve` | Kein Fehler - die vorhandene Zertifikatsdatei war bereits genauso neu oder neuer als die abgerufene, daher wurde nichts überschrieben (Abschnitt 2.4.4 in `TECHNICAL_REFERENCE.de.md`). |
+| Exit-Code `11` | `client.py retrieve --service-check` | Der Dienst hat nach `--exec` nicht das neue Zertifikat präsentiert; die bisherigen Dateien wurden wiederhergestellt und werden wieder ausgeliefert (Abschnitt 9.16). Die Ausgabe des Laufs zeigt, was jedes Ziel präsentiert hat. |
+| Exit-Code `12` | `client.py retrieve --service-check` | Der Dienst funktioniert nicht, auch nach Wiederherstellung der bisherigen Dateien (Abschnitt 9.16) - den Dienst selbst prüfen. |
+| `Service check before installing failed - nothing was changed:` | `client.py retrieve --service-check` | Ein Ziel hat vor der Installation keinen TLS-Handshake abgeschlossen (Abschnitt 9.16) - der Dienst läuft nicht, oder `HOST:PORT[/PROTO]` ist falsch. |
 | `Could not open GeoIP database '<path>' (backend=<backend>): No module named 'maxminddb'` (bzw. `'IP2Location'`) | `scs-server`/`scs-acme-server`, beim Start | Die Bibliothek für das konfigurierte `geoip_backend` ist nicht installiert (Abschnitt 2.2/9.13) - anders als ein fehlendes `josepy` bei `scs-acme-server` führt dies **nicht** zum Absturz des Servers; es wird protokolliert und per Benachrichtigung gemeldet, und die länderbasierte Zugriffskontrolle ist einfach deaktiviert, bis das Paket installiert und der Server neu gestartet wurde. Installieren Sie `python3-maxminddb` (Debian) oder `pip install sslcrtsrv[maxmind]`/`sslcrtsrv[ip2location]`, passend zum konfigurierten `geoip_backend`. |
 
 ### 11.2. Diagnose von DNS- und ACME-Fehlern
@@ -1707,7 +1848,10 @@ Es gibt kein einheitliches Logging-System - die Ausgabe jedes Tools verhält sic
 - **Ein `new-account`-/`new-order`-/`finalize`-Request eines ACME-Clients schlägt mit einem JSON-Body `urn:ietf:params:acme:error:...` fehl**: Dies ist das standardisierte Problem-Details-Format aus RFC 8555 (`verify_acme_jws()` in Abschnitt 2.7.4 von `TECHNICAL_REFERENCE.de.md`) - die Felder `type`/`detail` im Response-Body benennen den genauen Grund (bad nonce, unauthorized, malformed, ...) weitaus präziser als alles, was serverseitig geloggt wird; die meisten ACME-Client-Bibliotheken geben diesen Body bei einem Fehler direkt aus.
 - **`new-order` (oder `finalize`) schlägt mit einem eigenen Fehler-`type` fehl, der nicht mit `urn:ietf:...` beginnt**: Die projekteigenen Fehlertypen (im Gegensatz zu den Standardtypen aus RFC 8555) verwenden stattdessen einfache, HTTPS-förmige `type`-URLs - z. B. ein `orderConflict` bei einem zweiten `finalize`-Versuch für eine FQDN-Menge, für die bereits eine andere Order im Zustand `processing` ist (Hinweis zu `acme_processing_locks` in Abschnitt 2.7.3/3.6 von `TECHNICAL_REFERENCE.de.md`).
 - **Eine Order bleibt weit länger als `acme_finalize_retry_after_seconds` im Zustand `processing`**: Prüfen Sie, ob `crtrequest.py` tatsächlich planmäßig läuft (Abschnitt 9.3) und ob `acme_enabled` in der von ihm gelesenen `server_config.json` auf `true` steht (Hinweis zu `--config` in Abschnitt 6.5) - der ACME-Ausstellungsdurchlauf von `crtrequest.py` wird vollständig übersprungen, wenn dieses Flag nicht gesetzt ist, genau wie der Bereinigungsdurchlauf (Abschnitt 4.6, Punkt 4). Läuft es, behandeln Sie den Fall genau wie das DNS-/`acme.sh`-Troubleshooting aus Abschnitt 9.4/11.2 - `--debug-acme` zeigt denselben zugrunde liegenden Aufruf `acme.sh --signcsr`, den auch der CSR-Relay-Pfad verwendet.
-- **Der eigene Request-/Retry-Timeout eines echten ACME-Clients ist kürzer als das Cron-Intervall von `crtrequest.py` in diesem Deployment**: Manche ACME-Client-Implementierungen haben einen fest codierten clientseitigen Timeout für `finalize`, der kürzer ist, als es allein `Retry-After` nahelegen würde (`ACME_SERVER_DESIGN.md` §11 risk 3) - die praktische Abhilfe besteht darin, `crtrequest.py` so häufig auszuführen, dass der eigene Retry der meisten Clients innerhalb ihrer Wartezeit erfolgreich ist; eine serverseitige Einstellung gibt es dafür nicht.
+- **`finalize` schlägt mit `rateLimited` fehl, und der Administrator erhält "ACME account ...: finalize held back for ..."**: Der Account hat bereits `acme_undownloaded_limit` Zertifikate für diese Namen (innerhalb von `acme_undownloaded_window_days`), die er nie heruntergeladen hat (Abschnitt 5.1). Der Client gibt auf, bevor die Ausstellung abgeschlossen ist, und beginnt mit neuem Schlüssel von vorn - erhöhen Sie seinen eigenen Timeout (certbot `--issuance-timeout 600`) und prüfen Sie, ob die Ausstellung direkt nach `finalize` startet (nächster Punkt). Die Sperre entfällt, sobald weniger nicht heruntergeladene Zertifikate im Zeitraum liegen; mit `acme_undownloaded_limit` auf `0` sofort. In den Client-Details von admintui zeigt die Spalte *Downloaded* bei solchen Orders `never`.
+- **Die Ausstellung wartet auf den geplanten Durchlauf, obwohl `acme_trigger_crtrequest_on_finalize` nicht `false` ist**: Prüfen Sie, ob `sslcrtsrv-crtrequest.path` aktiviert und aktiv ist (`systemctl status sslcrtsrv-crtrequest.path`), ob es bei verlegtem `data_dir` `<data_dir>/crtrequest.trigger` überwacht (Abschnitt 4.4), und das Log von `scs-acme-server` auf `Could not write crtrequest trigger file` - die Datei muss für `sslcrtsrv` beschreibbar sein. Jedes `finalize` sollte als Durchlauf in `journalctl -u sslcrtsrv-crtrequest` erscheinen.
+- **Der eigene Request-/Retry-Timeout eines echten ACME-Clients ist kürzer als das Cron-Intervall von `crtrequest.py` in diesem Deployment**: Manche ACME-Client-Implementierungen haben einen fest codierten clientseitigen Timeout für `finalize`, der kürzer ist, als es allein `Retry-After` nahelegen würde (`ACME_SERVER_DESIGN.md` §11 risk 3) - standardmäßig startet `acme_trigger_crtrequest_on_finalize` die Ausstellung direkt nach `finalize`, und `acme_finalize_retry_after_seconds` (15) hält den Client beim Abfragen, sodass die Ausstellung meist rechtzeitig abgeschlossen ist. Reicht das nicht, erhöhen Sie nach Möglichkeit den Timeout des Clients; `acme_undownloaded_limit` verhindert, dass ein solcher Client nicht heruntergeladene Zertifikate ansammelt (siehe den Punkt zu `rateLimited` oben).
+- **Ein ACME-Client (z. B. eine FortiGate) meldet „This order is not ready to be finalized“, und das Log von `scs-acme-server` zeigt `finalize rejected (orderNotReady): ... order.status=valid`**: Der Client hat nach einem früheren `finalize` das Warten aufgegeben, nimmt nun die gespeicherte Order wieder auf und finalisiert sie erneut, statt das Zertifikat herunterzuladen. Mit demselben Schlüssel wie zuvor antwortet der Server mit dem aktuellen Zustand der Order (geloggt als `finalize repeated for an already finalized order with the same key`), und der Client kann das Zertifikat herunterladen. Mit einem neuen Schlüssel (`csr_key_matches=False` im Log) muss der Client eine neue Order beginnen. Entfernen Sie dazu die ACME-Registrierung des Zertifikats auf dem Client oder legen Sie sie neu an. Lassen Sie `acme_trigger_crtrequest_on_finalize` (Abschnitt 5.1) aktiviert (Standard), damit die Ausstellung abgeschlossen ist, bevor der Client aufgibt.
 - **Ein ACME-Client verweigert selbst das Fortfahren nach dem Schritt `authz`/`chall`** und meldet einen unbekannten Challenge-`type`: Dies ist das höchstpriorisierte offene Risiko dieses Designs (Abschnitt 2.7.4 in `TECHNICAL_REFERENCE.de.md`/`ACME_SERVER_DESIGN.md` §11 risk 1) - das Authorization-Objekt ist schemakonform, beschreibt aber eine Admin-Freigabe statt einer echten Challenge, und ob die JSON-Verarbeitung eines bestimmten Clients einen unbekannten `type`-String toleriert, auch wenn `status` bereits `valid` ist, ist nicht gegen jeden realen Client getestet. Tritt dies auf, handelt es sich um eine echte architektonische Einschränkung dieses v1-Designs, nicht um eine Fehlkonfiguration - auf Seiten dieses Servers gibt es derzeit keinen Workaround.
 - **`cltmanager.py acme_confirm`/`listall` zeigt einen Account an, aber es erscheinen nie Orders dafür**: Prüfen Sie, ob der Account tatsächlich bestätigt ist (`status='confirmed'`, nicht `'registered'`) - `new-order`-Aufrufe eines unbestätigten Accounts werden genauso abgelehnt wie Requests eines unbestätigten klassischen Clients (die Ebenen der Zugriffskontrolle aus Abschnitt 2.4.1 in `TECHNICAL_REFERENCE.de.md` gelten hier identisch).
 - **Ein bestätigter Account erhält plötzlich bei jedem Request `403`/"Account is not yet confirmed"**: Prüfen Sie, ob für ihn ein IP-Pin gesetzt ist (`cltmanager.py list <client-id>`, Abschnitt 9.10) - eine Pin-Abweichung ist in der Antwort selbst bewusst nicht von „nicht bestätigt“ zu unterscheiden. Kommt der Request tatsächlich von hinter dem Reverse Proxy, prüfen Sie außerdem, ob `acme_trusted_proxy_ip` (Abschnitt 4.6/5.1) auf die tatsächliche Adresse dieses Proxys gesetzt ist - andernfalls scheint jeder Request vom Proxy zu stammen und passt nie zu einem Pin, der auf die echte Adresse des Clients gesetzt ist.
@@ -1721,7 +1865,7 @@ Es gibt kein einheitliches Logging-System - die Ausgabe jedes Tools verhält sic
 
 ```
 scs-server [init | test-notifier] [options]
-scs-client <init|register|request|listcerts|info|retrieve|checkversion|listpackages|update> [options]
+scs-client <init|register|request|rekey|listcerts|info|retrieve|checkversion|listpackages|update> [options]
 scs-crtmanager <list|addlocal|update|delete|delete-invalid|warn-stale-downloads|set-provider|init-db-key|migrate-encrypt-keys> [options]
 scs-cltmanager <listall|list|registration_command|confirm|acme_confirm|revoke|delete|assign|revoke_permission|set_expiry|clean_requests|set_allowed_ip> [options]
 scs-crtrequest [--cert-name FQDNS] [--staging] [--force] [--debug-acme]

@@ -1,0 +1,34 @@
+[Unit]
+Description=SSLCrtSrv certificate issuance/renewal pass (crtrequest)
+Documentation=https://github.com/GarryG/sslcrtsrv
+# Started by sslcrtsrv-crtrequest.timer (scheduled pass) and/or
+# sslcrtsrv-crtrequest.path (immediately after an ACME finalize, when
+# acme_trigger_crtrequest_on_finalize is set). Neither is enabled by default.
+ConditionPathExists=/etc/sslcrtsrv/server_config.json
+ConditionPathExists=/etc/sslcrtsrv/crtrequest_config.json
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# The only account with the DNS API credentials (crtrequest_config.json) and
+# the per-certificate acme.sh directories - never the internet-facing
+# sslcrtsrv user. Group sslcrtsrv gives it the shared database and log dir.
+User=sslcrtsrv-issuer
+Group=sslcrtsrv-issuer
+SupplementaryGroups=sslcrtsrv
+UMask=0007
+ExecStart=/usr/bin/scs-crtrequest --notify
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/sslcrtsrv
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true

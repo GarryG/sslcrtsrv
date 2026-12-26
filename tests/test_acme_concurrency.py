@@ -39,6 +39,13 @@ def _utcnow():
     return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
 
+def _fp(cert_pem):
+    """The issued certificate's real key fingerprint - crtrequest's CSR
+    path now rejects a certificate whose key isn't the CSR's."""
+    from sslcrtsrv.common.csr_utils import certificate_public_key_fingerprint
+    return certificate_public_key_fingerprint(cert_pem)
+
+
 def _make_self_signed_cert_pem(common_name, days=90):
     """A real, valid, parseable self-signed certificate - just enough for
     crtrequest.extract_validity_end_date()'s real `openssl x509 -enddate`
@@ -158,7 +165,7 @@ class TestExpiryRacingInFlightIssuance(AcmeConcurrencyTestCase):
         cert_pem = _make_self_signed_cert_pem(fqdns)
         cert_dir = self._cert_dir(cert_pem)
         result = crtrequest.update_database_with_certificate_from_csr(
-            cert_dir, fqdns, order.id, csr_key_fingerprint="fp-a")
+            cert_dir, fqdns, order.id, csr_key_fingerprint=_fp(cert_pem))
 
         self.assertFalse(result, "a stale issuance for an already-invalidated order must be discarded")
         self.assertIsNone(database.get_acme_certificate_by_order_id(order.id))
@@ -190,9 +197,10 @@ class TestFreshOrderReacquiringLock(AcmeConcurrencyTestCase):
         self.assertEqual(self._lock_holder(fqdns), order_b.id)
 
         # Order A's stale acme.sh call now "succeeds" too late.
-        cert_dir_a = self._cert_dir(_make_self_signed_cert_pem(fqdns))
+        cert_pem_a = _make_self_signed_cert_pem(fqdns)
+        cert_dir_a = self._cert_dir(cert_pem_a)
         result_a = crtrequest.update_database_with_certificate_from_csr(
-            cert_dir_a, fqdns, order_a.id, csr_key_fingerprint="fp-a")
+            cert_dir_a, fqdns, order_a.id, csr_key_fingerprint=_fp(cert_pem_a))
         self.assertFalse(result_a)
 
         # Order B must be completely unaffected by A's late arrival.
@@ -204,7 +212,7 @@ class TestFreshOrderReacquiringLock(AcmeConcurrencyTestCase):
         cert_pem_b = _make_self_signed_cert_pem(fqdns)
         cert_dir_b = self._cert_dir(cert_pem_b)
         result_b = crtrequest.update_database_with_certificate_from_csr(
-            cert_dir_b, fqdns, order_b.id, csr_key_fingerprint="fp-b")
+            cert_dir_b, fqdns, order_b.id, csr_key_fingerprint=_fp(cert_pem_b))
         self.assertTrue(result_b)
         self.assertEqual(database.get_certificate(fqdns).public_key, cert_pem_b)
 
@@ -266,7 +274,7 @@ class TestRenewalCertificateImmutability(AcmeConcurrencyTestCase):
             order_a.id, fqdns, csr_pem="csr-a", csr_key_fingerprint="fp-a"))
         cert_pem_a = _make_self_signed_cert_pem(fqdns, days=90)
         self.assertTrue(crtrequest.update_database_with_certificate_from_csr(
-            self._cert_dir(cert_pem_a), fqdns, order_a.id, csr_key_fingerprint="fp-a"))
+            self._cert_dir(cert_pem_a), fqdns, order_a.id, csr_key_fingerprint=_fp(cert_pem_a)))
 
         # A later renewal for the identical fqdns, with a different key/CSR.
         order_b = self._make_order(account.id, fqdns, datetime.timedelta(days=7))
@@ -274,7 +282,7 @@ class TestRenewalCertificateImmutability(AcmeConcurrencyTestCase):
             order_b.id, fqdns, csr_pem="csr-b", csr_key_fingerprint="fp-b"))
         cert_pem_b = _make_self_signed_cert_pem(fqdns, days=90)
         self.assertTrue(crtrequest.update_database_with_certificate_from_csr(
-            self._cert_dir(cert_pem_b), fqdns, order_b.id, csr_key_fingerprint="fp-b"))
+            self._cert_dir(cert_pem_b), fqdns, order_b.id, csr_key_fingerprint=_fp(cert_pem_b)))
 
         self.assertNotEqual(cert_pem_a, cert_pem_b, "test setup sanity: the two certs must actually differ")
 

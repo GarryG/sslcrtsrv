@@ -1,4 +1,4 @@
-.TH SCS-CRTREQUEST 1 "December 2026" "sslcrtsrv 1.0.0" "SSLCrtSrv Manual"
+.TH SCS-CRTREQUEST 1 "December 2026" "sslcrtsrv 1.0.2" "SSLCrtSrv Manual"
 .SH NAME
 scs-crtrequest \- request and renew certificates via acme.sh
 .SH SYNOPSIS
@@ -10,9 +10,54 @@ drives
 .BR acme.sh (1)
 to request and renew every approved-and-due certificate in one pass, or one
 named certificate. It has no subcommands \(em behavior is selected entirely
-by flags. Typically run unattended (e.g. from cron), with no
+by flags. Typically run unattended (by
+.B sslcrtsrv\-crtrequest.timer
+or cron), with no
 .B \-\-cert\-name
-given so every approved certificate is processed.
+given so every certificate approved for a traditional client is processed.
+An ACME account's approvals are skipped; its certificates are issued from
+the CSRs its own client sends.
+.PP
+A certificate is due at the renewal time the CA suggests through ACME Renewal
+Information (ARI, RFC 9773), or 14 days before expiry, whichever comes first.
+The time is the one
+.B acme.sh
+saved at issuance
+.RB ( Le_NextRenewTime );
+about once a day the CA's
+.B renewalInfo
+endpoint is asked again, so a renewal the CA moves earlier is picked up.
+Without ARI or
+.B acme.sh
+state the 14-day rule alone applies.
+.PP
+Certificates of clients in CSR mode (client-held keys) are issued per client
+from the CSR that client sent, with
+.B acme.sh \-\-signcsr
+in a separate working directory
+.IR cert\-<id>\-c<client> .
+They are due with no certificate yet, after a key change, or by the renewal
+rule above. After a failure the batch pass waits one hour before retrying;
+.B \-\-cert\-name
+retries immediately and also covers these certificates.
+.PP
+It runs as the system user
+.BR sslcrtsrv\-issuer ,
+the only account holding the DNS API credentials. Started as root (a cron
+line,
+.BR scs-admintui (1)
+via sudo) it switches to that user before doing anything else; if the user
+doesn't exist it keeps running as root and logs a warning.
+.PP
+Only one pass runs at a time, guarded by
+.IR <data_dir>/crtrequest.lock .
+A batch pass that finds another pass running skips with exit status 0. A
+.B \-\-cert\-name
+or
+.B \-\-force\-dns\-refresh
+run waits up to 10 minutes for it, then fails.
+.B \-\-check\-dns\-only
+never waits.
 .SH OPTIONS
 .TP
 .BI "\-\-config " PATH
@@ -69,12 +114,33 @@ notification via
 event) \(em a single message summarizing every error logged during the run.
 Off by default; meant for unattended runs where nobody is watching stdout or
 the log file.
+.TP
+.BR \-v ", " \-\-verbose
+Show full step-by-step progress on the console, not just errors. The log
+file and syslog always get full detail.
+.TP
+.B \-\-summary
+Print one line at the end of a normal run: certificates considered, renewed,
+not due yet, and errored. Always printed, regardless of
+.BR \-\-verbose .
+.SH EXIT STATUS
+0 on success, including a batch pass skipped because another pass was
+running; 1 if anything failed.
 .SH FILES
 .I /etc/sslcrtsrv/server_config.json
 \(em default configuration file.
 .br
-.I crtrequest.log
-\(em typical redirected-output log path for a cron invocation.
+.I /etc/sslcrtsrv/crtrequest_config.json
+\(em DNS provider credentials; owned by
+.BR sslcrtsrv\-issuer ,
+mode 0600.
+.br
+.I /opt/sslcrtsrv/logs/crtrequest.log
+\(em rotating log file (directory set by
+.BR log_dir ).
+.br
+.I /opt/sslcrtsrv/crtrequest.lock
+\(em run lock.
 .SH SEE ALSO
 .BR scs-server (1),
 .BR scs-crtmanager (1),

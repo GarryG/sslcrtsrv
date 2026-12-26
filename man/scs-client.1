@@ -1,4 +1,4 @@
-.TH SCS-CLIENT 1 "December 2026" "sslcrtsrv 1.0.0" "SSLCrtSrv Manual"
+.TH SCS-CLIENT 1 "December 2026" "sslcrtsrv 1.0.2" "SSLCrtSrv Manual"
 .SH NAME
 scs-client \- register with an SSLCrtSrv server and request, list, and retrieve managed certificates
 .SH SYNOPSIS
@@ -50,8 +50,51 @@ event on success.
 .TP
 .BI "request " "domains..."
 Register interest in a new FQDNs set (one comma-separated argument, or several
-space-separated ones). Fires
+space-separated ones). With
+.B \-\-csr
+(implied by
+.BR \-\-key\-name ,
+.B \-\-key\-type
+and
+.BR \-\-key\-lifetime )
+the client keeps the private key and sends only a CSR; the server never holds
+that certificate's key.
+.BI \-\-key\-name " NAME"
+selects the local key (default
+.BR default ,
+shared by all certificates);
+.BI \-\-key\-type " TYPE"
+.RB ( ec\-256 " (default), " ec\-384 ", " rsa\-2048 ", " rsa\-3072 ", " rsa\-4096 )
+applies when that key is created;
+.BI \-\-key\-lifetime " MONTHS"
+(1\-36, default
+.B csr_defaults.key_lifetime_months
+or 12) sets how long the key is used before
+.B retrieve
+replaces it. Fires
 .B client_certificate_requested
+on success.
+.TP
+.BI "rekey " "[options]"
+Create a new client-held key, restarting its lifetime, and send a new CSR for
+every certificate that uses it; the server reissues on its next pass (with
+.BR \-\-at\-renewal :
+at each certificate's next scheduled renewal), and the old key is removed once
+.B retrieve
+has installed the new certificate. Options:
+.BI \-\-key\-name " NAME"
+(default
+.BR default )
+or
+.BR \-\-all ,
+and
+.BI \-\-key\-type " TYPE"
+and
+.BI \-\-key\-lifetime " MONTHS"
+for the new key,
+.BR \-\-at\-renewal .
+Fires
+.B client_key_rotated
 on success.
 .TP
 .B listcerts
@@ -69,7 +112,27 @@ Fetch and save certificate data. Options:
 .BR \-\-intermediate ,
 .BR \-\-combined ,
 .BR \-\-all " (a path prefix producing " .key / .cer / .inter " files),"
-.BR \-\-exec " (a shell command to run afterwards)."
+.BR \-\-exec " (a shell command to run afterwards),"
+.BI \-\-service\-check " HOST:PORT[/PROTO]"
+(repeatable; needs
+.BR \-\-exec ),
+.BI \-\-service\-timeout " SECONDS"
+(default 60),
+.BI \-\-service\-sni " NAME".
+With
+.BR \-\-service\-check ,
+the service must complete a TLS handshake before anything is changed; the
+files being replaced are backed up to
+.IR FILE .sslcrtsrv\-bak,
+the new ones written, and after
+.B \-\-exec
+every target must present exactly the new certificate. If one does not, the
+backups are restored and
+.B \-\-exec
+runs again. PROTO
+.RB ( smtp ", " imap ", " pop3 ", " ftp )
+selects STARTTLS; without it TLS is spoken directly. The server name sent
+defaults to the certificate's first non-wildcard name.
 Exits
 .B 10
 instead of writing anything when an existing, still-valid destination file is
@@ -77,6 +140,10 @@ already as new as the one just fetched \(em not treated as a failure, and
 fires no success-event notification either. Otherwise fires
 .B client_certificate_retrieved
 when a file was actually written or replaced.
+For a certificate in CSR mode the server sends no key; the client uses its own
+key matching the certificate and writes nothing if none matches. Before
+fetching, it replaces every client-held key whose lifetime has passed and sends
+new CSRs, which the server uses at the next scheduled renewal.
 .TP
 .B checkversion
 Compare this client's version against the server's. Exits
@@ -118,10 +185,26 @@ error).
 .B retrieve
 only: the existing destination file was already current, nothing was written.
 Not an error.
+.TP
+.B 11
+.B retrieve \-\-service\-check
+only: the service did not present the new certificate; the previous files were
+restored and are served again.
+.TP
+.B 12
+.B retrieve \-\-service\-check
+only: the service does not work, also after restoring the previous files.
 .SH FILES
 .I /etc/sslcrtsrv/client_config.json
 \(em default configuration file, holding the client's identity keypair,
 server address, registration secret, and optional notifier/update settings.
+.br
+.I /etc/sslcrtsrv/keys/
+\(em client-held private keys for CSR mode (
+.B csr_key_dir
+in
+.IR client_config.json ),
+one directory per key name, files mode 0600.
 .SH SEE ALSO
 .BR scs-server (1)
 .PP

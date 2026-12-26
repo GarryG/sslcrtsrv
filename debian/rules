@@ -69,8 +69,13 @@ override_dh_auto_install:
 # `scs-server init`, but don't auto-enable or start either one on install -
 # there is no server_config.json yet at that point (and acme_enabled
 # defaults to unset even once one exists).
+# dh_installsystemd only installs debian/sslcrtsrv-server.<name>.* units for
+# a --name it is given, so each additional unit name needs its own call
+# (--name=sslcrtsrv-crtrequest picks up its .service, .timer and .path).
 override_dh_installsystemd:
 	dh_installsystemd --no-enable --no-start
+	dh_installsystemd --no-enable --no-start --name=sslcrtsrv-acme-server
+	dh_installsystemd --no-enable --no-start --name=sslcrtsrv-crtrequest
 
 # tests/ (see tests/test_acme_concurrency.py) is a real, runnable suite, but
 # deliberately kept out of the package build regardless: it needs runtime

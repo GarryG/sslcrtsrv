@@ -5,7 +5,9 @@ This script handles initial certificate requests and renewals using acme.sh
 """
 
 import collections
+import fcntl
 import os
+import pwd
 import shutil
 import sys
 import subprocess
@@ -14,6 +16,7 @@ import datetime
 import logging
 import argparse
 import threading
+import time
 from pathlib import Path
 from typing import List, Dict, Optional
 
@@ -23,11 +26,14 @@ from .common.database import (
     init_database, get_db_session, get_certificate, create_certificate_entry, configure_database
 )
 from .common import database
-from .common import acme_jose
+from .common import csr_utils
+from .common import ari
+from .common import constants as common_constants
 from .common.constants import (
     BASE_CONFIG_DIR, ACME_PROVIDERS, MANUAL_ACME_PROVIDER, DEFAULT_ACME_PROVIDER,
     ACME_BASE_RETRY_SECONDS, ACME_MAX_RETRY_SECONDS, ACME_DEFAULT_MAX_ISSUANCE_ATTEMPTS,
     ACME_DEFAULT_UNCONFIRMED_ACCOUNT_RETENTION_DAYS, ACME_DEFAULT_NONCE_TTL_SECONDS,
+    ISSUER_USER, CRTREQUEST_LOCK_FILENAME, CRTREQUEST_LOCK_WAIT_SECONDS,
 )
 
 # Logging is configured in main() via common/logging_utils.py's
@@ -69,6 +75,59 @@ class _ErrorCollectingHandler(logging.Handler):
         self.records.append(record.getMessage())
 
 
+def _drop_privileges_if_root() -> Optional[str]:
+    """Run as ISSUER_USER even when started as root (the documented cron line,
+    admintui via sudo), so certificate directories, the log file and the DB
+    journal are never created root-owned. Must run before logging is set up,
+    so the log file is opened as the issuer. Returns a warning to log once
+    logging is up, or None. The umask keeps created files group-writable for
+    the shared sslcrtsrv group (DB journal, lock file, log)."""
+    os.umask(0o007)
+    if os.geteuid() != 0:
+        return None
+    try:
+        pw = pwd.getpwnam(ISSUER_USER)
+    except KeyError:
+        return (f"Running as root: system user '{ISSUER_USER}' doesn't exist, so certificate "
+                f"directories and logs are created root-owned (see Manual.MD Section 4.1.1).")
+    os.initgroups(pw.pw_name, pw.pw_gid)
+    os.setgid(pw.pw_gid)
+    os.setuid(pw.pw_uid)
+    os.environ.update(HOME=pw.pw_dir, USER=pw.pw_name, LOGNAME=pw.pw_name)
+    return None
+
+
+def _acquire_run_lock(wait_seconds: float = 0):
+    """Exclusive lock on <DATA_DIR>/crtrequest.lock, so two passes (timer/cron,
+    the ACME finalize trigger, admintui's "Issue now") never run at once.
+    Returns the open lock file - keep it open to hold the lock - or None if it
+    wasn't acquired within wait_seconds (0 = don't wait). The file is opened in
+    append mode and never deleted: truncating or unlinking a file another
+    process holds a lock on would let two processes each "hold" the lock."""
+    os.makedirs(common_constants.DATA_DIR, exist_ok=True)
+    lock_file = open(os.path.join(common_constants.DATA_DIR, CRTREQUEST_LOCK_FILENAME), 'a')
+    deadline = time.monotonic() + wait_seconds
+    announced = False
+    while True:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return lock_file
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                lock_file.close()
+                return None
+            if not announced:
+                logger.info("Waiting for a running crtrequest.py pass to finish...")
+                announced = True
+            time.sleep(min(2, remaining))
+
+
+def _release_run_lock(lock_file) -> None:
+    fcntl.flock(lock_file, fcntl.LOCK_UN)
+    lock_file.close()
+
+
 def resolve_acme_server(acme_provider: str, staging: bool) -> str:
     """Map a Certificate.acme_provider value to the acme.sh --server value to use.
 
@@ -106,17 +165,32 @@ def resolve_acme_sh_path(crtrequest_config: dict) -> str:
         )
     return acme_sh_path
 
-def certificate_directory_path(cert_home_dir: str, cert_id: int) -> str:
-    """Path of a certificate's own, isolated acme.sh --home directory (see
-    request_new_certificate()/renew_certificate()'s --home flag) - nothing
-    else ever reads or writes it, so once the certificate's DB row is gone
-    it's unconditionally orphaned (see crtmanager.delete_certificate_and_directory).
-    """
-    return os.path.join(cert_home_dir, f"cert-{cert_id}")
+def certificate_directory_path(cert_home_dir: str, cert_id: int, suffix: Optional[str] = None) -> str:
+    """Path of an acme.sh --home directory for one certificate.
 
-def create_certificate_directory(cert_home_dir: str, cert_id: int) -> str:
+    Without suffix: cert-<id>, used by the server-key issuance
+    (request_new_certificate()). Every CSR-based issuance gets its own
+    directory, cert-<id>-<suffix> (acme_home_suffix()/csr_home_suffix()):
+    acme.sh keeps per-domain state (domain key, CSR) in its home and
+    `--signcsr` only signs the supplied CSR when no domain key exists there,
+    so a shared home would sign the wrong key. Nothing else reads or writes
+    these directories; see crtmanager.delete_certificate_and_directory() and
+    cleanup_orphaned_issuance_dirs() for their removal.
+    """
+    name = f"cert-{cert_id}" if not suffix else f"cert-{cert_id}-{suffix}"
+    return os.path.join(cert_home_dir, name)
+
+def acme_home_suffix(account_client_id: int) -> str:
+    """Home-directory suffix for an ACME account's CSR-relay issuance."""
+    return f"acme-a{account_client_id}"
+
+def csr_home_suffix(client_db_id: int) -> str:
+    """Home-directory suffix for a native client's CSR-mode issuance."""
+    return f"c{client_db_id}"
+
+def create_certificate_directory(cert_home_dir: str, cert_id: int, suffix: Optional[str] = None) -> str:
     """Create certificate directory structure"""
-    cert_dir = certificate_directory_path(cert_home_dir, cert_id)
+    cert_dir = certificate_directory_path(cert_home_dir, cert_id, suffix)
     Path(cert_dir).mkdir(parents=True, exist_ok=True)
     return cert_dir
 
@@ -377,9 +451,10 @@ def request_new_certificate(client_id: int, fqdns: str, cert_id: int, acme_provi
         logger.error(f"Error requesting new certificate: {e}")
         return False
 
-def request_new_certificate_from_csr(order_id: int, fqdns: str, cert_id: int, csr_pem: str,
+def request_new_certificate_from_csr(order_id, fqdns: str, cert_id: int, csr_pem: str,
                                       acme_provider: str = DEFAULT_ACME_PROVIDER, staging: bool = False,
-                                      force_reissue: bool = False, debug: bool = False):
+                                      force_reissue: bool = False, debug: bool = False,
+                                      home_suffix: Optional[str] = None, label: Optional[str] = None):
     """CSR-relay counterpart to request_new_certificate() (ACME_SERVER_DESIGN.md
     §6.1): relays an ACME client's own CSR to the real upstream CA via
     `acme.sh --signcsr`, deliberately with **no `--key-file`** - `--signcsr`
@@ -392,7 +467,14 @@ def request_new_certificate_from_csr(order_id: int, fqdns: str, cert_id: int, cs
     into record_acme_order_failure()'s last_issuance_error field - the same
     information the traditional path already logs, just also surfaced to
     whoever's looking at the order's own DB row.
+
+    home_suffix selects the acme.sh --home directory (cert-<id>-<suffix>,
+    see certificate_directory_path()) - every CSR-based issuance must use a
+    directory of its own, never the server-key issuance's cert-<id>. label
+    names the requester in log messages (defaults to "ACME order <id>"); the
+    native protocol's CSR mode (process_csr_relations()) passes its own.
     """
+    label = label or f"ACME order {order_id}"
     try:
         try:
             acme_server = resolve_acme_server(acme_provider, staging)
@@ -407,7 +489,7 @@ def request_new_certificate_from_csr(order_id: int, fqdns: str, cert_id: int, cs
             logger.error(message)
             return False, message
 
-        cert_dir = create_certificate_directory(cert_home_dir, cert_id)
+        cert_dir = create_certificate_directory(cert_home_dir, cert_id, home_suffix)
 
         crtrequest_config = load_crtrequest_config()
         dns_provider_config = crtrequest_config.get('DNS_PROVIDER_CONFIG')
@@ -469,30 +551,9 @@ def request_new_certificate_from_csr(order_id: int, fqdns: str, cert_id: int, cs
         return execute_acme_command(cmd, env_vars, timeout_seconds=ACME_SH_TIMEOUT_SECONDS, capture_tail_lines=20)
 
     except Exception as e:
-        message = f"Error requesting new certificate from CSR for ACME order {order_id}: {e}"
+        message = f"Error requesting new certificate from CSR for {label}: {e}"
         logger.error(message)
         return False, message
-
-def renew_certificate(cert_id: int, cert_home_dir: str) -> bool:
-    """Renew an existing certificate using acme.sh"""
-    try:
-        # Create certificate directory path
-        cert_dir = create_certificate_directory(cert_home_dir, cert_id)
-        
-        # Build acme.sh command for renewal
-        cmd = [
-            'acme.sh',
-            '--home', cert_dir,
-            '--refresh',
-            '--install-cert'
-        ]
-        
-        # Execute the command
-        return execute_acme_command(cmd)
-        
-    except Exception as e:
-        logger.error(f"Error renewing certificate: {e}")
-        return False
 
 def _acme_challenge_dns_name(domain: str) -> str:
     """The DNS name that must carry a CNAME delegating this domain's ACME
@@ -656,7 +717,7 @@ def check_dns_for_certificates(cert_name=None) -> bool:
     return all_ok
 
 def _attempt_issue_or_renew(fqdns, client_id, cert_home_dir, acme_provider, staging, force, debug=False,
-                            check_dns=True) -> bool:
+                            check_dns=True, renewal_due: bool = False) -> bool:
     """Create/reuse a certificate's DB row and attempt to (re)issue it via acme.sh,
     updating the DB on success or cleaning up a never-succeeded placeholder on failure.
 
@@ -732,7 +793,11 @@ def _attempt_issue_or_renew(fqdns, client_id, cert_home_dir, acme_provider, stag
     # half of this fix).
     existing_cert = get_certificate(fqdns)
     switching_from_staging = not staging and existing_cert is not None and existing_cert.is_staging
-    force_reissue = force or switching_from_staging
+    # renewal_due: crtrequest.py's own renewal decision (ARI time or safety
+    # net, renewal_due()) is authoritative - acme.sh's stored schedule must
+    # not turn it into a RENEW_SKIP. Separate from `force`, which also
+    # governs the staging-over-production guard below.
+    force_reissue = force or switching_from_staging or renewal_due
     if switching_from_staging and not force:
         logger.info(f"{fqdns} currently has a staging certificate - forcing acme.sh to actually "
                     f"reissue for this production request instead of possibly skipping it")
@@ -764,6 +829,7 @@ def _attempt_issue_or_renew(fqdns, client_id, cert_home_dir, acme_provider, stag
 
     cert_dir = create_certificate_directory(cert_home_dir, cert_id)
     if update_database_with_certificate(cert_dir, fqdns, is_staging=staging, force=force):
+        record_issued_renewal_state(cert_dir, fqdns, fqdns)
         return True
 
     logger.error(f"acme.sh reported success for {fqdns}, but no certificate file was found in "
@@ -823,22 +889,41 @@ def process_certificates(cert_name=None, staging=False, force=False, debug=False
                 logger.info(f"{cert_name} also has a live ACME order (docs/TECHNICAL_REFERENCE.md Section 2.7.1) - "
                             f"proceeding with its own, independent traditional-protocol issuance")
             acme_provider = (existing_cert.acme_provider if existing_cert else None) or default_provider
-            ok = _attempt_issue_or_renew(cert_name, None, cert_home_dir, acme_provider, staging, force, debug=debug,
-                                          check_dns=check_dns)
-            if counts is not None:
-                counts['total'] += 1
-                counts['renewed' if ok else 'errors'] += 1
+            csr_relations = database.get_csr_relations(cert_name)
+            ok = True
+            if csr_relations and not _has_active_server_key_relation(cert_name):
+                logger.info(f"{cert_name}: every active client holds its own key (CSR mode) - "
+                            f"no server-key certificate issued")
+            else:
+                ok = _attempt_issue_or_renew(cert_name, None, cert_home_dir, acme_provider, staging, force,
+                                              debug=debug, check_dns=check_dns)
+                if counts is not None:
+                    counts['total'] += 1
+                    counts['renewed' if ok else 'errors'] += 1
+            if csr_relations:
+                ok = process_csr_relations(cert_home_dir, default_provider, staging, force, debug=debug,
+                                           check_dns=check_dns, counts=counts, fqdns=cert_name,
+                                           explicit=True) and ok
             logger.info("Certificate processing completed")
             return ok
 
-        # Batch mode (e.g. cron): every certificate a client currently has
-        # approved access to.
+        # Batch mode (e.g. cron): every certificate a traditional client
+        # currently has approved access to in server-key mode (CSR-mode
+        # relations are issued per client by process_csr_relations() below). An ACME account's approval is
+        # skipped: its certificate is issued from the CSR its own client sends
+        # at renewal time (the ACME pass further down), so a traditional issuance
+        # here would be a second upstream issuance nobody retrieves. The same
+        # fqdns approved for a traditional client is still processed via that
+        # client's own relation.
         session = get_db_session()
         from sqlalchemy import text
         query = text('''
             SELECT ccr.client_id, ccr.fqdns, ccr.status, ccr.permission_valid_until
             FROM client_certificate_relations ccr
             WHERE ccr.status = 1
+              AND ccr.csr_pem IS NULL
+              AND NOT EXISTS (SELECT 1 FROM clients c
+                              WHERE c.id = ccr.client_id AND c.client_kind = 'acme')
             ORDER BY ccr.fqdns
         ''')
         relations = session.execute(query).fetchall()
@@ -895,7 +980,10 @@ def process_certificates(cert_name=None, staging=False, force=False, debug=False
                 continue
 
             acme_provider = existing_cert.acme_provider or default_provider
-            has_certificate_data = bool(existing_cert.public_key)
+            # This loop serves server-key clients, which need a certificate
+            # *with* the server's key: a row holding only a certificate from a
+            # client's CSR (CSR mode, ACME relay) counts as not issued yet.
+            has_certificate_data = bool(existing_cert.public_key and existing_cert.private_key)
 
             if not has_certificate_data:
                 # Certificate row exists but has no actual certificate data (a
@@ -937,21 +1025,33 @@ def process_certificates(cert_name=None, staging=False, force=False, debug=False
 
             import pytz
             now = datetime.datetime.now(pytz.UTC)
-            days_remaining = (validity_end - now).days
-            if validity_end < now or days_remaining < 14:
-                logger.info(f"Certificate for {fqdns} needs renewal. Days remaining: {days_remaining if days_remaining >= 0 else 'expired'}")
+            state = refresh_renewal_state(
+                certificate_directory_path(cert_home_dir, existing_cert.id) if cert_home_dir else None,
+                existing_cert.public_key, fqdns, _renewal_state(existing_cert), now, fqdns)
+            reason = renewal_due(validity_end, state['next_renewal_at'], now)
+            if reason:
+                logger.info(f"Certificate for {fqdns} needs renewal: {reason}")
                 ok = _attempt_issue_or_renew(fqdns, client_id, cert_home_dir, acme_provider, staging, force,
-                                              debug=debug, check_dns=check_dns)
+                                              debug=debug, check_dns=check_dns, renewal_due=True)
                 if not ok:
                     all_ok = False
                 if counts is not None:
                     counts['total'] += 1
                     counts['renewed' if ok else 'errors'] += 1
             else:
-                logger.info(f"Certificate for {fqdns} is still valid until {validity_end}. No renewal needed.")
+                logger.info(f"Certificate for {fqdns} is still valid until {validity_end}. No renewal needed - "
+                            f"{describe_next_renewal(validity_end, state['next_renewal_at'])}.")
                 if counts is not None:
                     counts['total'] += 1
                     counts['not_due'] += 1
+
+        # Client-held-key (CSR) mode: one certificate per client relation,
+        # issued from that client's own CSR.
+        if not process_csr_relations(cert_home_dir, default_provider, staging, force, debug=debug,
+                                     check_dns=check_dns, counts=counts):
+            all_ok = False
+
+        cleanup_orphaned_issuance_dirs(cert_home_dir)
 
         # ACME (RFC 8555) support: a separate pass over AcmeOrder rows,
         # alongside (not instead of) the traditional ClientCertificateRelation
@@ -999,14 +1099,15 @@ def process_certificates(cert_name=None, staging=False, force=False, debug=False
                         counts['errors'] += 1
                     continue
 
+                home_suffix = acme_home_suffix(order.account_client_id)
                 result = request_new_certificate_from_csr(
                     order.id, order.fqdns, cert.id, order.csr_pem,
                     acme_provider=cert.acme_provider or default_provider, staging=staging,
-                    force_reissue=True, debug=debug)
+                    force_reissue=True, debug=debug, home_suffix=home_suffix)
                 success, error_message = result
 
                 if success:
-                    cert_dir = create_certificate_directory(cert_home_dir, cert.id)
+                    cert_dir = create_certificate_directory(cert_home_dir, cert.id, home_suffix)
                     order_ok = update_database_with_certificate_from_csr(
                         cert_dir, order.fqdns, order.id, order.csr_key_fingerprint, is_staging=staging)
                     if not order_ok:
@@ -1036,12 +1137,421 @@ def process_certificates(cert_name=None, staging=False, force=False, debug=False
                         counts['total'] += 1
                         counts['errors'] += 1
 
+            refresh_acme_certificate_windows(cert_home_dir)
+
         logger.info("Certificate processing completed")
         return all_ok
 
     except Exception as e:
         logger.error(f"Error in process_certificates: {e}")
         raise
+
+# --- Renewal timing (ACME Renewal Information, RFC 9773) ---
+# A certificate is renewed at its stored renewal time (acme.sh's
+# Le_NextRenewTime, ARI-based when the CA offers ARI, kept current by the
+# ARI re-check below) or when fewer than RENEWAL_SAFETY_NET_DAYS are left,
+# whichever comes first. Without a stored time only the safety net applies.
+RENEWAL_SAFETY_NET_DAYS = 14
+# How often the CA's renewalInfo endpoint is asked (acme.sh's own cron
+# re-checks on every run; Retry-After is honored within these bounds).
+ARI_RECHECK_DEFAULT = datetime.timedelta(hours=24)
+ARI_RECHECK_MIN = datetime.timedelta(hours=1)
+ARI_RECHECK_AFTER_FAILURE = datetime.timedelta(hours=6)
+
+
+def _fmt_time(value) -> str:
+    return _as_utc(value).strftime('%Y-%m-%d %H:%M UTC')
+
+
+def renewal_due(validity_end, next_renewal_at, now) -> Optional[str]:
+    """Why an issued certificate needs renewing now, or None. The single
+    renewal-timing decision for both server-key and CSR-mode certificates."""
+    validity_end = _as_utc(validity_end)
+    next_renewal_at = _as_utc(next_renewal_at)
+    if validity_end is None:
+        return "certificate validity unknown"
+    if validity_end < now:
+        return "certificate expired"
+    if next_renewal_at is not None and now >= next_renewal_at:
+        return f"renewal time {_fmt_time(next_renewal_at)} reached (ARI/acme.sh)"
+    days_remaining = (validity_end - now).days
+    if days_remaining < RENEWAL_SAFETY_NET_DAYS:
+        return f"{days_remaining} day(s) remaining"
+    return None
+
+
+def describe_next_renewal(validity_end, next_renewal_at) -> str:
+    """Human-readable 'when will this be renewed' for logs."""
+    validity_end = _as_utc(validity_end)
+    net = validity_end - datetime.timedelta(days=RENEWAL_SAFETY_NET_DAYS) if validity_end else None
+    next_renewal_at = _as_utc(next_renewal_at)
+    if next_renewal_at is not None and (net is None or next_renewal_at <= net):
+        return f"next renewal {_fmt_time(next_renewal_at)} (ARI/acme.sh)"
+    if net is not None:
+        return f"next renewal {_fmt_time(net)} ({RENEWAL_SAFETY_NET_DAYS} days before expiry)"
+    return "next renewal unknown"
+
+
+def _renewal_state(row, prefix='') -> dict:
+    return {name: _as_utc(getattr(row, prefix + name, None)) for name in database.RENEWAL_STATE_FIELDS}
+
+
+def refresh_renewal_state(cert_dir, cert_pem, fqdns, state: dict, now, label, client_db_id=None) -> dict:
+    """Bring an issued certificate's renewal state up to date before the due
+    check, persisting any change (database.set_renewal_state()):
+
+    1. no stored renewal time yet (certificate issued before this existed):
+       take acme.sh's Le_NextRenewTime from the domain conf in cert_dir;
+    2. ARI re-check due: ask the CA's renewalInfo endpoint (directory = the
+       conf's Le_API, i.e. exactly the CA/environment that issued it) and,
+       like acme.sh's renew(), pick a new time if the stored one lies
+       outside the suggested window.
+
+    `state` holds RENEWAL_STATE_FIELDS (aware UTC or None); returns it updated."""
+    check_due = state['ari_next_check_at'] is None or now >= state['ari_next_check_at']
+    if state['next_renewal_at'] is not None and not check_due:
+        return state
+    conf = ari.read_acme_renewal_state(cert_dir) if cert_dir else None
+    if conf is None:
+        return state
+
+    updates = {}
+    if state['next_renewal_at'] is None and conf['next_renewal_at'] is not None:
+        updates['next_renewal_at'] = conf['next_renewal_at']
+        logger.info(f"{label}: renewal time {_fmt_time(conf['next_renewal_at'])} taken from acme.sh")
+
+    if check_due and conf['directory_url'] and cert_pem:
+        result = ari.fetch_renewal_info(conf['directory_url'], cert_pem, now=now)
+        if result is None:
+            updates['ari_next_check_at'] = now + ARI_RECHECK_AFTER_FAILURE
+        else:
+            start, end, retry_after = result
+            current = updates.get('next_renewal_at', state['next_renewal_at'])
+            picked = ari.pick_renewal_time(start, end, current)
+            updates['ari_window_start'] = start
+            updates['ari_window_end'] = end
+            if picked != current:
+                updates['next_renewal_at'] = picked
+                logger.info(f"{label}: ARI window {_fmt_time(start)} - {_fmt_time(end)}, "
+                            f"renewal time moved to {_fmt_time(picked)}")
+            updates['ari_next_check_at'] = _ari_next_check(retry_after, now)
+
+    if updates:
+        database.set_renewal_state(fqdns, client_id=client_db_id, **updates)
+        state = dict(state, **updates)
+    return state
+
+
+def _ari_next_check(retry_after, now):
+    """When to ask renewalInfo again after a successful fetch: Retry-After,
+    bounded to ARI_RECHECK_MIN..ARI_RECHECK_DEFAULT."""
+    delay = ARI_RECHECK_DEFAULT if retry_after is None else datetime.timedelta(seconds=retry_after)
+    return now + min(max(delay, ARI_RECHECK_MIN), ARI_RECHECK_DEFAULT)
+
+
+def refresh_acme_certificate_windows(cert_home_dir, now=None) -> None:
+    """Fetch the upstream CA's ARI window for every current certificate
+    relayed to an ACME account (scs-acme-server's renewalInfo endpoint
+    serves it to the ACME client). The directory comes from the acme.sh
+    domain conf in the account's issuance home (cert-<id>-acme-a<account>),
+    so it is exactly the CA/environment that issued the certificate."""
+    import pytz
+    now = now or datetime.datetime.now(pytz.UTC)
+    if not cert_home_dir:
+        return
+    for acme_cert, order in database.get_acme_certificates_for_ari_check(now):
+        label = f"ACME order {order.id} ({order.fqdns})"
+        cert_id = database.get_certificate_id(order.fqdns)
+        conf = None
+        if cert_id is not None:
+            conf = ari.read_acme_renewal_state(certificate_directory_path(
+                cert_home_dir, cert_id, acme_home_suffix(order.account_client_id)))
+        result = None
+        if conf and conf['directory_url']:
+            result = ari.fetch_renewal_info(conf['directory_url'], acme_cert.certificate_pem, now=now)
+        if result is None:
+            database.set_acme_certificate_ari(acme_cert.id, ari_next_check_at=now + ARI_RECHECK_AFTER_FAILURE)
+            continue
+        start, end, retry_after = result
+        if (_as_utc(acme_cert.ari_window_start), _as_utc(acme_cert.ari_window_end)) != (start, end):
+            logger.info(f"{label}: upstream ARI window {_fmt_time(start)} - {_fmt_time(end)}")
+        database.set_acme_certificate_ari(acme_cert.id, ari_window_start=start, ari_window_end=end,
+                                          ari_next_check_at=_ari_next_check(retry_after, now))
+
+
+def record_issued_renewal_state(cert_dir, fqdns, label, client_db_id=None) -> None:
+    """After a successful issuance: store the renewal time acme.sh picked for
+    the new certificate (it fetched the ARI window itself, so the next
+    re-check is a day away)."""
+    import pytz
+    conf = ari.read_acme_renewal_state(cert_dir) if cert_dir else None
+    next_renewal_at = conf['next_renewal_at'] if conf else None
+    database.set_renewal_state(fqdns, client_id=client_db_id, next_renewal_at=next_renewal_at,
+                               ari_window_start=None, ari_window_end=None,
+                               ari_next_check_at=datetime.datetime.now(pytz.UTC) + ARI_RECHECK_DEFAULT)
+    if next_renewal_at is not None:
+        logger.info(f"{label}: next renewal {_fmt_time(next_renewal_at)} (ARI/acme.sh)")
+
+
+# After a failed CSR-mode issuance, the batch pass waits this long before
+# trying the same relation again (an explicit --cert-name run doesn't wait):
+# every attempt is a real order at the CA, which limits failed validations.
+CSR_RETRY_AFTER_FAILURE = datetime.timedelta(hours=1)
+
+# Let's Encrypt issues at most 5 certificates for the exact same set of names
+# per week; every CSR-mode client needs its own certificate.
+CSR_DUPLICATE_CERT_WARN_THRESHOLD = 5
+
+
+def _has_active_server_key_relation(fqdns: str) -> bool:
+    """True if some traditional client has an active server-key-mode
+    permission for fqdns, i.e. someone needs the shared, server-generated
+    certificate."""
+    from sqlalchemy import or_
+    from .common.database import Client, ClientCertificateRelation
+    session = get_db_session()
+    try:
+        row = (session.query(ClientCertificateRelation.client_id)
+               .join(Client, ClientCertificateRelation.client_id == Client.id)
+               .filter(ClientCertificateRelation.fqdns == fqdns,
+                       ClientCertificateRelation.status == 1,
+                       ClientCertificateRelation.csr_pem.is_(None),
+                       Client.client_kind != 'acme',
+                       or_(ClientCertificateRelation.permission_valid_until.is_(None),
+                           ClientCertificateRelation.permission_valid_until > database._utcnow()))
+               .first())
+        return row is not None
+    finally:
+        session.close()
+
+
+def _as_utc(value):
+    if value is not None and value.tzinfo is None:
+        import pytz
+        return value.replace(tzinfo=pytz.UTC)
+    return value
+
+
+def csr_relation_needs_issuance(relation, now) -> Optional[str]:
+    """Why a CSR-mode relation needs a (new) certificate now, or None if it
+    doesn't. The single place that decides renewal timing for CSR mode."""
+    if not relation.cert_pem:
+        return "no certificate issued yet"
+    if relation.csr_reissue_pending:
+        return "new CSR (key change)"
+    return renewal_due(relation.cert_validity_end_date, relation.cert_next_renewal_at, now)
+
+
+def process_csr_relations(cert_home_dir, default_provider, staging, force, debug=False, check_dns=True,
+                          counts: dict = None, fqdns: Optional[str] = None, explicit: bool = False) -> bool:
+    """Issue/renew the certificates of client-held-key (CSR mode) relations.
+
+    Each such relation gets its own certificate, issued from the client's
+    stored CSR with `acme.sh --signcsr` in its own acme.sh home
+    (cert-<id>-c<client db id>), and stored on the relation
+    (database.store_relation_certificate(), which refuses a certificate
+    whose key isn't the CSR's). The server never sees a private key here.
+
+    fqdns limits the pass to one certificate; explicit=True (--cert-name /
+    admintui "Issue now") issues regardless of the renewal window and the
+    retry delay after a failure. Returns False if any issuance failed."""
+    import pytz
+    from collections import Counter
+
+    relations = database.get_csr_relations(fqdns)
+    if not relations:
+        return True
+    logger.info(f"Found {len(relations)} active client-held-key (CSR mode) relation(s)")
+
+    per_fqdns = Counter(relation.fqdns for relation, _ in relations)
+    for name, n in per_fqdns.items():
+        if n > CSR_DUPLICATE_CERT_WARN_THRESHOLD:
+            logger.warning(f"{name}: {n} clients hold their own key for this certificate - each needs its "
+                           f"own certificate, and Let's Encrypt issues at most "
+                           f"{CSR_DUPLICATE_CERT_WARN_THRESHOLD} per week for the same names")
+
+    if not cert_home_dir:
+        logger.error("cert_home_dir not found in server config - cannot issue CSR-mode certificates")
+        return False
+
+    now = datetime.datetime.now(pytz.UTC)
+    dns_ok_cache = {}
+    all_ok = True
+
+    def _count(key):
+        if counts is not None:
+            counts['total'] += 1
+            counts[key] += 1
+
+    for relation, client in relations:
+        label = f"client {client.client_id} ({relation.fqdns}, client-held key)"
+
+        if not (explicit or force) and relation.cert_pem and not relation.csr_reissue_pending:
+            shared = get_certificate(relation.fqdns)
+            if shared is not None:
+                state = refresh_renewal_state(
+                    certificate_directory_path(cert_home_dir, shared.id, csr_home_suffix(client.id)),
+                    relation.cert_pem, relation.fqdns, _renewal_state(relation, 'cert_'), now, label,
+                    client_db_id=client.id)
+                relation.cert_next_renewal_at = state['next_renewal_at']
+
+        reason = "explicit request" if (explicit or force) else csr_relation_needs_issuance(relation, now)
+        if reason is None:
+            logger.info(f"{label}: certificate valid until {relation.cert_validity_end_date}, no renewal needed - "
+                        f"{describe_next_renewal(relation.cert_validity_end_date, relation.cert_next_renewal_at)}")
+            _count('not_due')
+            continue
+
+        last_attempt = _as_utc(relation.last_issuance_attempt_at)
+        if (not explicit and relation.last_issuance_error and last_attempt is not None
+                and now - last_attempt < CSR_RETRY_AFTER_FAILURE):
+            logger.info(f"{label}: last attempt failed at {last_attempt}, retrying after "
+                        f"{last_attempt + CSR_RETRY_AFTER_FAILURE}")
+            _count('not_due')
+            continue
+
+        cert = get_or_create_placeholder_certificate(relation.fqdns)
+        if cert is None:
+            logger.error(f"{label}: could not create/reuse the certificate entry")
+            all_ok = False
+            _count('errors')
+            continue
+        if cert.acme_provider == MANUAL_ACME_PROVIDER:
+            logger.warning(f"{label}: certificate is managed manually (acme_provider={MANUAL_ACME_PROVIDER}) - "
+                           f"cannot issue from the client's CSR")
+            _count('not_due')
+            continue
+
+        if check_dns:
+            if relation.fqdns not in dns_ok_cache:
+                dns_ok_cache[relation.fqdns] = check_dns_delegation(relation.fqdns)
+            if not dns_ok_cache[relation.fqdns]:
+                logger.warning(f"Skipping {label}: required DNS delegation is not (fully) in place")
+                database.record_relation_issuance_failure(client.id, relation.fqdns,
+                                                          "DNS delegation check failed")
+                all_ok = False
+                _count('errors')
+                continue
+
+        logger.info(f"{label}: issuing ({reason})")
+        home_suffix = csr_home_suffix(client.id)
+        # Always --force: the decision above is authoritative, and acme.sh's
+        # own schedule for this home must not turn it into a RENEW_SKIP.
+        success, error_message = request_new_certificate_from_csr(
+            None, relation.fqdns, cert.id, relation.csr_pem,
+            acme_provider=cert.acme_provider or default_provider, staging=staging,
+            force_reissue=True, debug=debug, home_suffix=home_suffix, label=label)
+
+        if not success:
+            message = error_message or "acme.sh skipped or failed"
+            logger.error(f"Failed to issue certificate for {label}: {message}")
+            database.record_relation_issuance_failure(client.id, relation.fqdns, message)
+            all_ok = False
+            _count('errors')
+            continue
+
+        cert_dir = create_certificate_directory(cert_home_dir, cert.id, home_suffix)
+        stored, message = _store_csr_relation_result(cert_dir, client.id, relation.fqdns,
+                                                     relation.csr_key_fingerprint, staging, label)
+        if not stored:
+            database.record_relation_issuance_failure(client.id, relation.fqdns, message)
+            all_ok = False
+            _count('errors')
+            continue
+        _count('renewed')
+
+    return all_ok
+
+
+def _store_csr_relation_result(cert_dir, client_db_id, fqdns, csr_key_fingerprint, staging, label):
+    """Read the certificate acme.sh wrote for a CSR-mode relation and store
+    it on the relation. Returns (ok, error_message)."""
+    from datetime import datetime as _dt
+    import pytz
+
+    cert_files = read_certificate_files(cert_dir)
+    cert_content = cert_files['cert']
+    if not cert_content:
+        message = f"acme.sh reported success but wrote no certificate to {cert_dir}"
+        logger.error(f"{label}: {message}")
+        return False, message
+
+    validity_end = extract_validity_end_date(cert_content)
+    if validity_end is None:
+        message = "could not determine the issued certificate's validity end date"
+        logger.error(f"{label}: {message}")
+        return False, message
+    validity_end_dt = _dt.strptime(validity_end.split('+')[0], '%Y-%m-%d %H:%M:%S').replace(tzinfo=pytz.UTC)
+
+    key_fingerprint = csr_utils.certificate_public_key_fingerprint(cert_content)
+    if key_fingerprint != csr_key_fingerprint:
+        message = (f"issued certificate's key ({key_fingerprint}) is not the CSR's key "
+                   f"({csr_key_fingerprint}) - discarded")
+        logger.error(f"{label}: {message}")
+        return False, message
+
+    detected_staging = certificate_looks_like_staging(cert_content)
+    is_staging = staging if detected_staging is None else detected_staging
+
+    if not database.store_relation_certificate(client_db_id, fqdns, cert_content, cert_files['intermediate'],
+                                               validity_end_dt, key_fingerprint, is_staging=is_staging):
+        message = "certificate not stored: the client's CSR changed during issuance, or the request is gone"
+        logger.warning(f"{label}: {message}")
+        return False, message
+
+    # Keep the shared certificate row informative for listings when no
+    # server-key certificate lives there (same rule as the ACME relay):
+    # never overwrite a server-held key, never replace a production
+    # certificate with a staging one.
+    existing = get_certificate(fqdns)
+    if existing is not None and not existing.private_key and not (
+            is_staging and existing.public_key and not existing.is_staging):
+        from .common.database import update_certificate
+        update_certificate(fqdns=fqdns, public_key=cert_content, private_key=None,
+                           intermediates=cert_files['intermediate'], validity_end_date=validity_end_dt,
+                           is_staging=is_staging, key_fingerprint=key_fingerprint)
+
+    record_issued_renewal_state(cert_dir, fqdns, label, client_db_id=client_db_id)
+    logger.info(f"{label}: certificate stored, valid until {validity_end_dt}")
+    return True, None
+
+
+def cleanup_orphaned_issuance_dirs(cert_home_dir) -> None:
+    """Remove CSR-issuance acme.sh homes nobody uses any more: cert-<id>-c<n>
+    without a CSR-mode relation (request revoked, client deleted) and
+    cert-<id>-acme-a<n> whose ACME account is gone. Each holds a full acme.sh
+    account state, so leaving them would accumulate forever."""
+    if not cert_home_dir or not os.path.isdir(cert_home_dir):
+        return
+    import re
+    keep_csr = database.get_csr_relation_dir_keys()
+    if keep_csr is None:
+        return  # DB error - don't delete anything on incomplete information
+    session = get_db_session()
+    try:
+        from sqlalchemy import text
+        acme_accounts = {row[0] for row in session.execute(
+            text("SELECT id FROM clients WHERE client_kind = 'acme'")).fetchall()}
+    finally:
+        session.close()
+
+    pattern = re.compile(r'^cert-(\d+)-(c|acme-a)(\d+)$')
+    for name in os.listdir(cert_home_dir):
+        match = pattern.match(name)
+        if not match:
+            continue
+        cert_id, kind, owner = int(match.group(1)), match.group(2), int(match.group(3))
+        if kind == 'c' and (cert_id, owner) in keep_csr:
+            continue
+        if kind == 'acme-a' and owner in acme_accounts:
+            continue
+        path = os.path.join(cert_home_dir, name)
+        try:
+            shutil.rmtree(path)
+            logger.info(f"Removed unused acme.sh directory {path}")
+        except OSError as e:
+            logger.warning(f"Could not remove unused acme.sh directory {path}: {e}")
+
 
 def force_refresh_dns_token(cert_name=None, debug=False) -> bool:
     """Force acme.sh to re-run its DNS-01 challenge for an already-issued
@@ -1108,6 +1618,16 @@ def force_refresh_dns_token(cert_name=None, debug=False) -> bool:
             logger.error(f"Could not resolve certificate ID for {fqdns}, skipping")
             all_ok = False
             continue
+
+        # CSR-mode clients each have their own acme.sh home - refresh those
+        # by reissuing from their CSRs.
+        if database.get_csr_relations(fqdns):
+            default_provider = config.get('default_acme_provider', DEFAULT_ACME_PROVIDER)
+            if not process_csr_relations(cert_home_dir, default_provider, is_staging, True, debug=debug,
+                                         fqdns=fqdns, explicit=True):
+                all_ok = False
+            if not _has_active_server_key_relation(fqdns):
+                continue
 
         logger.info(f"Forcing DNS token refresh for {fqdns}")
         success = request_new_certificate(None, fqdns, cert_id, acme_provider=acme_provider,
@@ -1286,7 +1806,18 @@ def update_database_with_certificate_from_csr(cert_dir: str, fqdns: str, order_i
             date_part = validity_end_date
         validity_end_date_dt = datetime.strptime(date_part, '%Y-%m-%d %H:%M:%S').replace(tzinfo=pytz.UTC)
 
-        key_fingerprint = acme_jose.certificate_public_key_fingerprint(cert_content)
+        key_fingerprint = csr_utils.certificate_public_key_fingerprint(cert_content)
+        if csr_key_fingerprint and key_fingerprint != csr_key_fingerprint:
+            logger.error(
+                f"ACME order {order_id} ({fqdns}): the issued certificate's key ({key_fingerprint}) is not "
+                f"the CSR's key ({csr_key_fingerprint}) - discarding it"
+            )
+            max_attempts = load_server_config().get('acme_max_issuance_attempts',
+                                                     ACME_DEFAULT_MAX_ISSUANCE_ATTEMPTS)
+            database.record_acme_order_failure(
+                order_id, "issued certificate does not match the CSR's key", max_attempts,
+                ACME_BASE_RETRY_SECONDS, ACME_MAX_RETRY_SECONDS)
+            return False
 
         if not database.mark_acme_order_valid(order_id):
             logger.warning(
@@ -1538,6 +2069,7 @@ def parse_arguments():
 def main():
     """Main entry point"""
     args = parse_arguments()
+    privilege_warning = _drop_privileges_if_root()
 
     # Loaded here (not just inside the try block below) so logging can be
     # set up from it before anything else runs - a failure still logs via
@@ -1553,6 +2085,8 @@ def main():
     from .common.logging_utils import setup_tool_logging
     setup_tool_logging(config, "crtrequest",
                        console_level=logging.INFO if args.verbose else logging.ERROR)
+    if privilege_warning:
+        logger.warning(privilege_warning)
 
     # Attached only for --notify runs, so a summary of everything that went
     # wrong can be sent in one admin notification at the end - see
@@ -1565,6 +2099,8 @@ def main():
 
     success = False
     unhandled_error = None
+    lock_file = None
+    skipped = False
     try:
         # Apply data_dir/database backend config first (see
         # common/database.py's configure_database()) - every init_database()
@@ -1576,7 +2112,29 @@ def main():
         configure_database(config)
 
         logger.info("Starting certificate request/renewal script")
-        if args.check_dns_only:
+        # --check-dns-only only reads, so it never waits for (or blocks) a pass.
+        # A batch pass that finds another pass running just skips - the running
+        # one already covers the work; a targeted run (admintui's "Issue now",
+        # --force-dns-refresh) waits for it instead.
+        proceed = True
+        if not args.check_dns_only:
+            targeted = bool(args.cert_name) or args.force_dns_refresh
+            lock_file = _acquire_run_lock(CRTREQUEST_LOCK_WAIT_SECONDS if targeted else 0)
+            if lock_file is None:
+                proceed = False
+                if targeted:
+                    logger.error(f"Another crtrequest.py pass is still running after "
+                                 f"{CRTREQUEST_LOCK_WAIT_SECONDS // 60} minutes - try again later.")
+                else:
+                    skipped = True
+                    success = True
+                    logger.info("Another crtrequest.py pass is already running - skipping this run.")
+                    if args.summary:
+                        print("Summary: skipped - another pass is running")
+
+        if not proceed:
+            pass
+        elif args.check_dns_only:
             success = check_dns_for_certificates(args.cert_name)
         elif args.force_dns_refresh:
             success = force_refresh_dns_token(args.cert_name, debug=args.debug_acme)
@@ -1592,7 +2150,9 @@ def main():
                 print(f"Summary: {counts['total']} total, {counts['renewed']} renewed, "
                       f"{counts['not_due']} not due yet, {counts['errors']} error(s)")
 
-        if success:
+        if skipped:
+            pass
+        elif success:
             logger.info("Script completed successfully")
         else:
             # process_certificates()/force_refresh_dns_token() log the specific
@@ -1605,6 +2165,8 @@ def main():
         logger.error(f"Script failed with error: {e}")
         success = False
     finally:
+        if lock_file is not None:
+            _release_run_lock(lock_file)
         if error_handler:
             logger.removeHandler(error_handler)
 

@@ -26,11 +26,14 @@ def ensure_secure_dir(dir_path: str, mode: int = 0o700) -> None:
     crash loop instead of a one-time, correctable warning.
     """
     os.makedirs(dir_path, mode=mode, exist_ok=True)
-    current_mode = os.stat(dir_path).st_mode & 0o777
+    st_mode = os.stat(dir_path).st_mode
+    current_mode = st_mode & 0o777
     if current_mode == mode:
         return
     try:
-        os.chmod(dir_path, mode)  # mode above is subject to umask, so re-assert it
+        # Keep setuid/setgid/sticky bits: packaging sets setgid on the shared
+        # directories so new files inherit the sslcrtsrv group.
+        os.chmod(dir_path, mode | (st_mode & 0o7000))  # mode above is subject to umask, so re-assert it
     except PermissionError:
         print(f"Warning: could not set permissions {oct(mode)} on {dir_path} (currently "
               f"{oct(current_mode)}, and not owned by this process) - leaving it as-is.")

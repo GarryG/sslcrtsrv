@@ -73,6 +73,15 @@ jobs:
           ref: ${{ env.RELEASE_TAG }}
           fetch-depth: 0
 
+      # The spec comes from the workflow's own commit, not the tag: a manual
+      # rebuild of an older tag then picks up spec fixes made since. For a
+      # tag push both are the same commit.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: workflow-src
+          sparse-checkout: packaging/rpm
+
       - name: Build RPM packages
         run: |
           # The checkout belongs to the runner's user, not the container's
@@ -81,7 +90,7 @@ jobs:
           VERSION="${RELEASE_TAG#v}"
           rpmdev-setuptree
           git archive --prefix="sslcrtsrv-${VERSION}/" -o "$HOME/rpmbuild/SOURCES/sslcrtsrv-${VERSION}.tar.gz" HEAD
-          cp packaging/rpm/sslcrtsrv.spec "$HOME/rpmbuild/SPECS/"
+          cp workflow-src/packaging/rpm/sslcrtsrv.spec "$HOME/rpmbuild/SPECS/"
           rpmbuild --define "version ${VERSION}" -ba "$HOME/rpmbuild/SPECS/sslcrtsrv.spec"
 
       - name: Collect artifacts

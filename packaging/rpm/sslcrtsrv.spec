@@ -6,8 +6,8 @@
 # this spec reproduces.
 #
 # Built by .github/workflows/release.yml in a Fedora/EPEL-compatible
-# container (needs python3-rpm-macros for %{python3_sitelib} and the
-# %pycached macro used below to let a single Python package's modules be
+# container (needs python3-rpm-macros for %%{python3_sitelib} and the
+# %%pycached macro used below to let a single Python package's modules be
 # split across two subpackages without rpmbuild's "unpackaged files" check
 # tripping over the separately-generated __pycache__ entries).
 #
@@ -172,7 +172,7 @@ exit 0
 
 %post server
 # Existing files: same group/mode fixes and 1.0.0 -> 1.0.1 migration as
-# debian/sslcrtsrv-server.postinst (directories themselves come from %files).
+# debian/sslcrtsrv-server.postinst (directories themselves come from %%files).
 # Only root-owned entries, -h: never follow a symlink (see debian postinst).
 find /opt/sslcrtsrv/certs -xdev -user root -exec chown -h sslcrtsrv-issuer:sslcrtsrv-issuer {} +
 for f in /etc/sslcrtsrv/server_config.json /opt/sslcrtsrv/keysrv.db \

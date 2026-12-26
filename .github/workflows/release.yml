@@ -134,8 +134,73 @@ jobs:
           name: source-tarballs
           path: dist/*
 
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      # The build script comes from the workflow's own commit (like the RPM
+      # spec above), so a manual rebuild of an older tag gets its fixes.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: workflow-src
+          sparse-checkout: packaging/windows
+
+      # Releases before 1.0.3 have no Windows support: skip the build for them.
+      - name: Check for Windows support
+        id: check
+        run: |
+          $supported = Test-Path src/sslcrtsrv/common/platform_paths.py
+          "supported=$($supported.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          if (-not $supported) { Write-Host "No Windows support in $env:RELEASE_TAG - skipping." }
+
+      - uses: actions/setup-python@v6
+        if: steps.check.outputs.supported == 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        if: steps.check.outputs.supported == 'true'
+        # Client dependencies only - no server modules end up in the build.
+        run: python -m pip install cryptography rich pyinstaller
+
+      - name: Run the client tests
+        if: steps.check.outputs.supported == 'true'
+        # Real icacls here: checks the ACL protection of keys and PFX files.
+        env:
+          PYTHONPATH: src;tests
+        run: >-
+          python -m unittest
+          tests.test_windows_client_support tests.test_service_check
+          tests.test_retrieve_service_check tests.test_client_keystore
+          tests.test_client_retrieve_validates_bundle tests.test_csr_utils
+          tests.test_validate_certificate_bundle
+
+      - name: Build the Windows client zip
+        if: steps.check.outputs.supported == 'true'
+        run: |
+          New-Item -ItemType Directory -Force packaging/windows | Out-Null
+          Copy-Item -Force workflow-src/packaging/windows/* packaging/windows/
+          python packaging/windows/build_windows.py --output-dir dist
+
+      - name: Smoke test
+        if: steps.check.outputs.supported == 'true'
+        run: |
+          Expand-Archive dist/*.zip -DestinationPath smoke
+          smoke/sslcrtsrv-client/scs-client/scs-client.exe --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - uses: actions/upload-artifact@v6
+        if: steps.check.outputs.supported == 'true'
+        with:
+          name: windows-client
+          path: dist/*.zip
+
   publish:
-    needs: [build-deb, build-rpm, build-tarballs]
+    needs: [build-deb, build-rpm, build-tarballs, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -155,3 +220,4 @@ jobs:
             artifacts/deb-packages/*
             artifacts/rpm-packages/*
             artifacts/source-tarballs/*
+            artifacts/windows-client/*

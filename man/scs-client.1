@@ -1,4 +1,4 @@
-.TH SCS-CLIENT 1 "December 2026" "sslcrtsrv 1.0.2" "SSLCrtSrv Manual"
+.TH SCS-CLIENT 1 "December 2026" "sslcrtsrv 1.0.3" "SSLCrtSrv Manual"
 .SH NAME
 scs-client \- register with an SSLCrtSrv server and request, list, and retrieve managed certificates
 .SH SYNOPSIS
@@ -18,7 +18,9 @@ Every subcommand except
 takes
 .BR \-\-config " " \fIPATH\fR
 (default
-.IR /etc/sslcrtsrv/client_config.json ),
+.IR /etc/sslcrtsrv/client_config.json ;
+on Windows
+.IR %ProgramData%\esslcrtsrv\eclient_config.json ),
 and automatically attempts an admin notification on completion, driven purely
 by whatever
 .I client_config.json's
@@ -112,7 +114,15 @@ Fetch and save certificate data. Options:
 .BR \-\-intermediate ,
 .BR \-\-combined ,
 .BR \-\-all " (a path prefix producing " .key / .cer / .inter " files),"
-.BR \-\-exec " (a shell command to run afterwards),"
+.BI \-\-pfx " PATH"
+(key, certificate and intermediate as PKCS#12),
+.BI \-\-pfx\-password\-file " FILE"
+(encrypt the PFX with the file's first line; default
+.BR $SSLCRTSRV_PFX_PASSWORD ,
+else unencrypted),
+.B \-\-exec
+(a shell command to run afterwards; it gets the certificate's SHA-1 thumbprint in
+.BR $SSLCRTSRV_CERT_THUMBPRINT ),
 .BI \-\-service\-check " HOST:PORT[/PROTO]"
 (repeatable; needs
 .BR \-\-exec ),
@@ -194,6 +204,20 @@ restored and are served again.
 .B 12
 .B retrieve \-\-service\-check
 only: the service does not work, also after restoring the previous files.
+.SH ENVIRONMENT
+.TP
+.B SSLCRTSRV_PFX_PASSWORD
+Password for
+.B retrieve \-\-pfx
+when
+.B \-\-pfx\-password\-file
+is not given.
+.TP
+.B SSLCRTSRV_CERT_THUMBPRINT
+Set for the
+.B retrieve \-\-exec
+command: the installed certificate's SHA-1 thumbprint (upper-case hex), or
+after a service-check rollback the restored one's.
 .SH FILES
 .I /etc/sslcrtsrv/client_config.json
 \(em default configuration file, holding the client's identity keypair,
@@ -205,6 +229,11 @@ server address, registration secret, and optional notifier/update settings.
 in
 .IR client_config.json ),
 one directory per key name, files mode 0600.
+.PP
+On Windows the configuration lives in
+.I %ProgramData%\esslcrtsrv
+and is protected by an ACL (SYSTEM, Administrators, the running user) instead
+of file modes.
 .SH SEE ALSO
 .BR scs-server (1)
 .PP

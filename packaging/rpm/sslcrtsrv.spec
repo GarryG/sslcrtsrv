@@ -222,6 +222,7 @@ exit 0
 %pycached %{python3_sitelib}/%{srcname}/common/auth_failure_tracker.py
 %pycached %{python3_sitelib}/%{srcname}/common/client_keystore.py
 %pycached %{python3_sitelib}/%{srcname}/common/service_check.py
+%pycached %{python3_sitelib}/%{srcname}/common/platform_paths.py
 %pycached %{python3_sitelib}/%{srcname}/common/client_utils.py
 %pycached %{python3_sitelib}/%{srcname}/common/config_watcher.py
 %pycached %{python3_sitelib}/%{srcname}/common/constants.py

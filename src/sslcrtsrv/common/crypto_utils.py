@@ -9,6 +9,8 @@ from cryptography.hazmat.backends import default_backend
 from cryptography.fernet import Fernet
 import hashlib
 import hmac
+from .system_utils import restrict_path
+from .platform_paths import IS_WINDOWS
 
 
 def generate_key_pair(key_size=2048):
@@ -37,8 +39,8 @@ def save_keys(private_key, public_key, private_key_path, public_key_path):
     with open(private_key_path, 'wb') as f:
         f.write(private_pem)
     
-    # Set secure permissions for private key
-    os.chmod(private_key_path, 0o600)
+    # Set secure permissions for private key (an ACL on Windows)
+    restrict_path(private_key_path, 0o600)
     
     # Save public key
     public_pem = public_key.public_bytes(
@@ -53,7 +55,8 @@ def save_keys(private_key, public_key, private_key_path, public_key_path):
     # of umask, rather than leaving it whatever the containing directory's
     # default happens to produce (relevant since generate_db_keypair()'s
     # directory may only be group-, not world-, readable now).
-    os.chmod(public_key_path, 0o644)
+    if not IS_WINDOWS:
+        os.chmod(public_key_path, 0o644)
 
 
 def load_private_key(private_key_path):

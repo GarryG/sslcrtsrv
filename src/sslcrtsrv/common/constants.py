@@ -1,5 +1,9 @@
 # Common constants for the SSL Key Repository application
 
+import os
+
+from . import platform_paths as _platform_paths
+
 # Network settings
 DEFAULT_SERVER_HOST = "localhost"
 DEFAULT_SERVER_PORT = 5514
@@ -89,10 +93,16 @@ REGISTRATION_TIMESTAMP_WINDOW_SECONDS = 300
 REQUEST_NONCE_BYTES = 16
 REQUEST_TIMESTAMP_WINDOW_SECONDS = 300
 
-# Database settings
-BASE_CONFIG_DIR = "/etc/sslcrtsrv"
-DATA_DIR = "/opt/sslcrtsrv"
-DATABASE_FILE = "/opt/sslcrtsrv/keysrv.db"
+# Database settings. Platform defaults: see common/platform_paths.py
+# (/etc/sslcrtsrv and /opt/sslcrtsrv on POSIX; %ProgramData%\sslcrtsrv on
+# Windows, where only the client runs).
+BASE_CONFIG_DIR = _platform_paths.config_dir()
+DATA_DIR = _platform_paths.data_dir()
+DATABASE_FILE = os.path.join(DATA_DIR, "keysrv.db")
+DEFAULT_CLIENT_CONFIG_FILE = _platform_paths.default_client_config()
+
+# scs-client retrieve --pfx: password source when --pfx-password-file is not given
+PFX_PASSWORD_ENV = "SSLCRTSRV_PFX_PASSWORD"
 
 # Default path of the server's own config file (keys, network settings,
 # registration secret, SMTP notification settings, ...) - shared by
@@ -102,8 +112,8 @@ DEFAULT_SERVER_CONFIG_FILE = f"{BASE_CONFIG_DIR}/server_config.json"
 
 # Dedicated keypair used only to encrypt Certificate.private_key at rest
 # (separate from the server's own identity keypair in server_config.json)
-DB_ENCRYPTION_PRIVATE_KEY_FILE = "/etc/sslcrtsrv/db_encryption_private.pem"
-DB_ENCRYPTION_PUBLIC_KEY_FILE = "/etc/sslcrtsrv/db_encryption_public.pem"
+DB_ENCRYPTION_PRIVATE_KEY_FILE = f"{BASE_CONFIG_DIR}/db_encryption_private.pem"
+DB_ENCRYPTION_PUBLIC_KEY_FILE = f"{BASE_CONFIG_DIR}/db_encryption_public.pem"
 
 # Default rotating-log-file directory for every tool's common/logging_utils.py
 # setup_tool_logging() call - alongside DATA_DIR rather than /var/log, so it

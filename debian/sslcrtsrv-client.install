@@ -23,6 +23,7 @@ usr/lib/python3/dist-packages/sslcrtsrv/common/__init__.py
 usr/lib/python3/dist-packages/sslcrtsrv/common/auth_failure_tracker.py
 usr/lib/python3/dist-packages/sslcrtsrv/common/client_keystore.py
 usr/lib/python3/dist-packages/sslcrtsrv/common/service_check.py
+usr/lib/python3/dist-packages/sslcrtsrv/common/platform_paths.py
 usr/lib/python3/dist-packages/sslcrtsrv/common/client_utils.py
 usr/lib/python3/dist-packages/sslcrtsrv/common/config_watcher.py
 usr/lib/python3/dist-packages/sslcrtsrv/common/constants.py

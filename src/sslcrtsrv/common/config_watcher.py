@@ -17,7 +17,17 @@ import threading
 import time
 from typing import Callable, Optional
 
-_libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+def _load_libc():
+    """libc with inotify, or None (non-Linux, e.g. the Windows client build,
+    which imports this module through common/server_utils.py)."""
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+    except OSError:
+        return None
+    return libc if hasattr(libc, "inotify_init1") else None
+
+
+_libc = _load_libc()
 
 # linux/inotify.h event masks (stable ABI, safe to hardcode)
 IN_ATTRIB = 0x00000004
@@ -78,6 +88,13 @@ class ConfigFileWatcher:
                 pass
 
     def _run(self):
+        if _libc is None:
+            message = (f"config file watcher not available on this platform (no inotify); changes to "
+                       f"{self.config_file_path} will require a manual restart to take effect.")
+            print(f"Warning: {message}", file=sys.stderr)
+            if self.on_error:
+                self.on_error(message)
+            return
         fd = _libc.inotify_init1(IN_NONBLOCK)
         if fd < 0:
             errno = ctypes.get_errno()

@@ -1,3 +1,18 @@
+sslcrtsrv (1.0.3-1) UNRELEASED; urgency=medium
+
+  * Windows client: self-contained scs-client.exe (PyInstaller) as a zip with
+    install, Task Scheduler and uninstall scripts; built by the release workflow
+  * client paths default to %ProgramData%\sslcrtsrv on Windows
+  * client keys and config protected by ACLs (icacls) on Windows
+  * scs-client retrieve: new --pfx and --pfx-password-file (PKCS#12 output)
+  * scs-client retrieve: --exec gets $SSLCRTSRV_CERT_THUMBPRINT
+  * new client package type "windows" for scs-client update
+  * config watcher no longer fails to import on systems without inotify
+  * fixed: scs-client tables crashed with UnicodeEncodeError when output was
+    redirected on Windows (cp1252)
+
+ -- Garry Glendown <sslcrtsrv@mlfwd.de>  Sat, 26 Dec 2026 21:00:00 +0000
+
 sslcrtsrv (1.0.2-1) RELEASED; urgency=medium
 
   * new CSR mode: clients keep their private keys (scs-client request --csr,

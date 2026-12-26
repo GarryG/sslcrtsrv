@@ -1,7 +1,7 @@
 
 # SSLCrtSrv Handbuch
 
-*Version: 1.0.2 / Letzte Aktualisierung: 2026-12-26* 
+*Version: 1.0.3 / Letzte Aktualisierung: 2026-12-26* 
 
 SSLCrtSrv ist ein selbst gehostetes Client/Server-System zum zentralen Anfordern, Ausstellen und sicheren Verteilen von TLS-Zertifikaten - per ACME-DNS-01-Automatisierung oder manuellem Upload - an beliebig viele registrierte Client-Hosts. Ein Administrator und ein Server ersetzen die manuelle Zertifikatsverwaltung pro Host über eine gesamte Host-Landschaft hinweg.
 
@@ -40,6 +40,7 @@ SSLCrtSrv ist ein selbst gehostetes Client/Server-System zum zentralen Anfordern
   - [4.5. Upgrade](#45-upgrade)
   - [4.6. ACME-Server-Einrichtung und Reverse Proxy](#46-acme-server-einrichtung-und-reverse-proxy)
   - [4.7. RPM-Pakete](#47-rpm-pakete)
+  - [4.8. Windows-Client](#48-windows-client)
 
 - [5. Konfigurationsreferenz](#5-konfigurationsreferenz)
   - [5.1. Server-Konfiguration (server_config.json)](#51-server-konfiguration-server_configjson)
@@ -93,6 +94,7 @@ SSLCrtSrv ist ein selbst gehostetes Client/Server-System zum zentralen Anfordern
   - [9.13. Netblock- und GeoIP-Zugriffskontrolle](#913-netblock--und-geoip-zugriffskontrolle)
   - [9.14. systemd-Hardening](#914-systemd-hardening)
   - [9.15. Private Schlüssel beim Client (CSR-Modus)](#915-private-schlüssel-beim-client-csr-modus)
+  - [9.16. Geprüfte Installation mit Rücknahme](#916-geprüfte-installation-mit-rücknahme)
 
 - [10. Benachrichtigungen](#10-benachrichtigungen)
   - [10.1. E-Mail-Benachrichtigungen](#101-e-mail-benachrichtigungen)
@@ -189,12 +191,12 @@ Seine Ziele, geordnet danach, wie direkt sie dieses Problem adressieren:
 
 ### 2.1. Unterstützte Betriebssysteme
 
-Linux ist die einzige unterstützte und getestete Zielplattform und speziell für die Server-Komponente die einzige, auf der sie überhaupt lauffähig ist: Die Live-Reload-Funktion der Konfigurationsdatei von `server.py` (`TECHNICAL_REFERENCE.de.md` Abschnitt 2.6) nutzt direkt die Linux-API `inotify` (über einen kleinen `ctypes`-Wrapper, nicht über eine portable Bibliothek), sodass `scs-server` seinen Datei-Watcher auf keinem Nicht-Linux-Betriebssystem starten kann. Für Linux-Hosts stehen derzeit zwei Installationswege zur Verfügung:
+Linux ist die unterstützte und getestete Plattform für alle Komponenten und die einzige, auf der der Server überhaupt lauffähig ist: Die Live-Reload-Funktion der Konfigurationsdatei von `server.py` (`TECHNICAL_REFERENCE.de.md` Abschnitt 2.6) nutzt direkt die Linux-API `inotify` (über einen kleinen `ctypes`-Wrapper, nicht über eine portable Bibliothek), sodass `scs-server` seinen Datei-Watcher auf keinem Nicht-Linux-Betriebssystem starten kann. Für Linux-Hosts stehen derzeit zwei Installationswege zur Verfügung:
 
 - **Debian/Ubuntu**, über die nativen `.deb`-Pakete (Abschnitt 4.1) - der primäre, aktiv gepflegte Verteilungsmechanismus, einschließlich einer `systemd`-Service-Unit und der Einrichtung eines dedizierten Systembenutzers.
 - **Jede andere Linux-Distribution**, über die distributionsunabhängigen Tarballs, die von `build-tarballs.py` erstellt werden (Abschnitt 4.2) - reiner Python-Quellcode plus eine `requirements.txt`, ohne Beteiligung von `dpkg`/`rpm`.
 
-Der Client (`client.py`) enthält selbst keinen Linux-spezifischen Code und könnte vermutlich auch auf einem anderen POSIX-artigen System laufen, dies ist jedoch weder getestet noch paketiert - seine Standardpfade für Konfiguration und Daten (`/etc/sslcrtsrv`, `/opt/sslcrtsrv`) und sein Dateiberechtigungsmodell (`chmod`-basiert, `TECHNICAL_REFERENCE.de.md` Abschnitt 2.3.5) setzen beide ein Unix-artiges Dateisystem voraus. Windows wird derzeit nicht unterstützt (wer dabei helfen möchte, ist herzlich willkommen ...).
+Der Client (`client.py`) läuft auch unter **Windows** (64 Bit, Windows 10 / Windows Server 2016 oder neuer), als eigenständiges `scs-client.exe`, das keine Python-Installation braucht (Abschnitt 4.8). Unter Windows liegt seine Konfiguration in `%ProgramData%\sslcrtsrv` und ist durch ACLs statt Dateimodi geschützt (`TECHNICAL_REFERENCE.de.md` Abschnitt 2.3.5). Andere POSIX-artige Systeme sind weder getestet noch paketiert.
 
 ### 2.2. Python-Version und Laufzeitabhängigkeiten
 
@@ -255,6 +257,8 @@ Dies muss **nicht** der tatsächliche primäre/autoritative DNS-Server Ihrer Dom
 - Ausgehende TCP-Verbindungen zum Host und Port des Servers.
 - Ein beschreibbarer Speicherort für `client_config.json` und für die Datei-Pfade für Schlüssel, Zertifikat und Intermediate, die an `client.py retrieve` übergeben werden.
 - Wenn in `client_config.json` ein Eintrag `notifiers`/`notification_routing` konfiguriert ist (Abschnitt 10.3.1): ausgehende Verbindungen zu dem, womit dieser Notifier tatsächlich kommuniziert, analog zum serverseitigen Hinweis in Abschnitt 2.4 - dies ist eine vollständig separate Notifier-Konfiguration, unabhängig von der des Servers, und der Client-Host benötigt ansonsten keinerlei SMTP-/HTTPS-Zugriff.
+
+Unter Windows bringt das Paket `scs-client.exe` (Abschnitt 4.8) Python und `cryptography` mit; sonst muss nichts installiert werden.
 
 Client-Hosts sind bewusst schlank gehalten: Auf Client-Seite gibt es keine lokale Datenbank, kein Admin-Dashboard und überhaupt keinen ACME-Client - ein Client-Host muss ausschließlich das Client/Server-Protokoll sprechen (`TECHNICAL_REFERENCE.de.md` Abschnitt 2.2).
 
@@ -523,7 +527,65 @@ rpmbuild --define "version <version>" -ba packaging/rpm/sslcrtsrv.spec
 
 Dieselben systemd-Units, dieselben dedizierten Systembenutzer `sslcrtsrv`/`sslcrtsrv-issuer`, dieselbe Verzeichnisstruktur `/etc/sslcrtsrv`/`/opt/sslcrtsrv` mit denselben Eigentümern und Modi und derselbe Zustand „installiert, aber nicht aktiviert/gestartet“ wie beim Debian-Paket (Abschnitte 4.4/4.1.1/8.1) - das `%pre`-Scriptlet von `sslcrtsrv-server` legt die Benutzer an, das Paket besitzt die Verzeichnisse, und sein `%post`-Scriptlet korrigiert vorhandene Dateien, entsprechend `debian/sslcrtsrv-server.postinst`.
 
-**Automatisierte Builds:** `.github/workflows/release.yml` baut die `.deb`s, diese RPM-Spec, die generischen Tarballs (Abschnitt 4.2) und einen einfachen Quell-Tarball und hängt sie alle an das GitHub-Release für jeden gepushten Tag `v<version>` an (derselbe Tag, den `internal/tools/publish_public_repo.py` beim Veröffentlichen einer neuen Version anlegt) - für ein getaggtes Release muss nichts von Hand gebaut oder hochgeladen werden.
+**Automatisierte Builds:** `.github/workflows/release.yml` baut die `.deb`s, diese RPM-Spec, die generischen Tarballs (Abschnitt 4.2), das Windows-Client-Zip (Abschnitt 4.8) und einen einfachen Quell-Tarball und hängt sie alle an das GitHub-Release für jeden gepushten Tag `v<version>` an (derselbe Tag, den `internal/tools/publish_public_repo.py` beim Veröffentlichen einer neuen Version anlegt) - für ein getaggtes Release muss nichts von Hand gebaut oder hochgeladen werden.
+
+### 4.8. Windows-Client
+
+Der Windows-Client ist `sslcrtsrv-client-windows-<version>-x64.zip`, an jedes GitHub-Release angehängt (Abschnitt 4.7) - ein eigenständiges `scs-client.exe` (mit PyInstaller gebaut, Python und `cryptography` enthalten) plus Installationsskripte. Von Hand unter Windows gebaut mit `python packaging\windows\build_windows.py` (benötigt `pip install cryptography rich pyinstaller`). Die Programmdatei ist nicht code-signiert, SmartScreen kann daher beim ersten Start warnen.
+
+**Installation** - Zip entpacken und in dessen Ordner `sslcrtsrv-client` aus einer PowerShell mit Administratorrechten ausführen:
+
+```
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -AddToPath
+```
+
+| Pfad | Inhalt |
+|---|---|
+| `C:\Program Files\sslcrtsrv\scs-client\scs-client.exe` | Der Client (`-InstallDir` ändert das Basisverzeichnis) |
+| `C:\Program Files\sslcrtsrv\register-task.ps1`, `uninstall.ps1` | Hilfsskript für die Aufgabenplanung, Deinstallation |
+| `%ProgramData%\sslcrtsrv\client_config.json` | Client-Konfiguration (Standard für `--config`) |
+| `%ProgramData%\sslcrtsrv\client_<id>_*.pem`, `keys\` | Identitäts-Schlüsselpaar des Clients, clientseitige Schlüssel (CSR-Modus) |
+
+`install.ps1` beschränkt `%ProgramData%\sslcrtsrv` auf SYSTEM und Administratoren; `scs-client` selbst setzt dieselbe ACL, zuzüglich des ausführenden Benutzers, auf jedes Verzeichnis und jede Schlüsseldatei, die er anlegt (`TECHNICAL_REFERENCE.de.md` Abschnitt 2.3.5). `install.ps1` aus einem neueren Zip aktualisiert eine Installation und behält die Konfiguration. Eingerichtet wird der Client aus einer Shell mit Administratorrechten, wie unter Linux (Abschnitt 4.3.2):
+
+```
+scs-client init --server-host certs.example.com --registration-secret <secret>
+scs-client register
+scs-client request www.example.com
+```
+
+**Zertifikate für Windows-Dienste** - IIS, RDP, Exchange und die meisten anderen Windows-Dienste beziehen ihr Zertifikat aus dem Windows-Zertifikatspeicher. `retrieve --pfx PATH` schreibt Schlüssel, Zertifikat und Intermediate in eine PKCS#12-Datei, die `--exec` importiert und bindet; `--exec` läuft über `cmd.exe` und erhält den Fingerabdruck (Thumbprint, SHA-1, Hex in Großbuchstaben) des neuen Zertifikats in `%SSLCRTSRV_CERT_THUMBPRINT%`:
+
+```
+scs-client retrieve www.example.com --pfx C:\certs\www.pfx --pfx-password-file C:\certs\www.pw ^
+    --exec "powershell -NoProfile -ExecutionPolicy Bypass -File C:\certs\bind-iis.ps1"
+```
+
+mit `C:\certs\bind-iis.ps1`, zum Beispiel:
+
+```
+$pw = ConvertTo-SecureString (Get-Content C:\certs\www.pw -TotalCount 1) -AsPlainText -Force
+Import-PfxCertificate -FilePath C:\certs\www.pfx -CertStoreLocation Cert:\LocalMachine\My -Password $pw | Out-Null
+Import-Module WebAdministration
+(Get-WebBinding -Name 'Default Web Site' -Protocol https).AddSslCertificate($env:SSLCRTSRV_CERT_THUMBPRINT, 'My')
+```
+
+Die PFX-Datei wird mit der ersten Zeile von `--pfx-password-file` verschlüsselt (AES-256), sonst mit `$SSLCRTSRV_PFX_PASSWORD`; ohne beides ist sie unverschlüsselt. In jedem Fall wird sie nur für den Eigentümer lesbar geschrieben, wie der PEM-Schlüssel. PEM-Dateien (`--key`, `--cert`, `--combined`, ...) funktionieren wie unter Linux, z. B. für nginx oder Apache unter Windows. `--pfx` gibt es auch unter Linux (Java-/Tomcat-Keystores), und die PFX-Datei gilt als vorhandenes Zertifikat für die Prüfung "bereits aktuell" (Exit `10`), wenn weder `--cert` noch `--combined` angegeben ist. `--service-check` (Abschnitt 9.16) behandelt die PFX-Datei wie jedes andere Ziel; nach einer Rücknahme erhält `--exec` den Fingerabdruck des vorherigen Zertifikats.
+
+**Geplante Erneuerung** - statt cron eine tägliche Aufgabe der Aufgabenplanung, die als SYSTEM läuft:
+
+```
+& 'C:\Program Files\sslcrtsrv\register-task.ps1' -Name www `
+    -Arguments 'retrieve www.example.com --pfx C:\certs\www.pfx --exec "..."'
+```
+
+legt `\sslcrtsrv\www` an (täglich um `-Time`, Standard `03:30`, plus bis zu `-RandomDelayMinutes`, Standard 60). `retrieve` lässt alles unverändert, solange das installierte Zertifikat aktuell ist; der tägliche Lauf wird also nur bei einer Erneuerung aktiv.
+
+**Updates** - `scs-client update` erkennt den Pakettyp `windows` und sucht daher mit `"update_package_base": "sslcrtsrv-client"` nach `sslcrtsrv-client-windows` im Katalog des Servers (Abschnitt 9.9). Es lädt das Zip herunter; installiert wird es wie oben mit `install.ps1` - das laufende `scs-client.exe` kann sich nicht selbst ersetzen.
+
+**Deinstallation** - `& 'C:\Program Files\sslcrtsrv\uninstall.ps1'` entfernt die geplanten Aufgaben unter `\sslcrtsrv\`, den PATH-Eintrag und das Programmverzeichnis; `%ProgramData%\sslcrtsrv` (Konfiguration und Schlüssel) bleibt erhalten, außer mit `-RemoveData`.
+
+Server, `crtrequest.py` und die Admin-Werkzeuge laufen nur unter Linux; die Notifier des Clients (Abschnitt 10.3.1) funktionieren unter Windows. Von `--exec` importierte Zertifikate bleiben nach einer Erneuerung im Zertifikatspeicher; alte dort bei Bedarf entfernen.
 
 ---
 
@@ -630,7 +692,7 @@ Wird von keinem `init`-Befehl erzeugt - kopieren Sie `src/crtrequest_config.json
 | `<data_dir>/keysrv.db` | Die Datenbank, wenn das sqlite-Backend verwendet wird (Standard - Abschnitt 3.5 von `TECHNICAL_REFERENCE.de.md`) | `server.py`/beliebiges Tool, bei der ersten Verwendung |
 | `<data_dir>/certs/cert-<id>/` | Das eigene `acme.sh`-Arbeitsverzeichnis eines Zertifikats | `crtrequest.py`, beim ersten Ausstellungsversuch |
 
-Alle oben genannten Pfade sind Standardwerte, wobei `<data_dir>` standardmäßig `/opt/sslcrtsrv` ist; `--config`/`--datadir`/`--certdir` (und für `crtrequest_config.json` ein an `crtrequest.py` selbst übergebenes `--config`) können sie alle verlegen, **mit Ausnahme** der Pfade des Schlüsselpaars für die DB-Verschlüsselung, die unabhängig von `--datadir` feste Konstanten unter `/etc/sslcrtsrv` sind (siehe Hinweis in Abschnitt 5.1).
+Alle oben genannten Pfade sind Standardwerte, wobei `<data_dir>` standardmäßig `/opt/sslcrtsrv` ist; der Windows-Client verwendet `%ProgramData%\sslcrtsrv` statt `/etc/sslcrtsrv` (Abschnitt 4.8); `--config`/`--datadir`/`--certdir` (und für `crtrequest_config.json` ein an `crtrequest.py` selbst übergebenes `--config`) können sie alle verlegen, **mit Ausnahme** der Pfade des Schlüsselpaars für die DB-Verschlüsselung, die unabhängig von `--datadir` feste Konstanten unter `/etc/sslcrtsrv` sind (siehe Hinweis in Abschnitt 5.1).
 
 ---
 
@@ -677,7 +739,7 @@ Derzeit bietet die CLI keinen Befehl zum Entfernen eines Client-Pakets, Notifier
 scs-client <init|register|request|rekey|listcerts|info|retrieve|checkversion|listpackages|update> [options]
 ```
 
-Jeder Subcommand außer `init` akzeptiert `--config PATH` (Standard: `/etc/sslcrtsrv/client_config.json`). Es gibt kein `--notify`-Flag: Jeder Subcommand außer `init` versucht nach Abschluss automatisch eine Admin-Benachrichtigung, allein abhängig davon, ob die Schlüssel `notifiers`/`notification_routing` in `client_config.json` für das jeweilige Ergebnis etwas routen (Abschnitt 10.3/10.3.1) - ist keiner der beiden Schlüssel konfiguriert, wird nichts gelesen oder gesendet.
+Jeder Subcommand außer `init` akzeptiert `--config PATH` (Standard: `/etc/sslcrtsrv/client_config.json`; unter Windows `%ProgramData%\sslcrtsrv\client_config.json`). Es gibt kein `--notify`-Flag: Jeder Subcommand außer `init` versucht nach Abschluss automatisch eine Admin-Benachrichtigung, allein abhängig davon, ob die Schlüssel `notifiers`/`notification_routing` in `client_config.json` für das jeweilige Ergebnis etwas routen (Abschnitt 10.3/10.3.1) - ist keiner der beiden Schlüssel konfiguriert, wird nichts gelesen oder gesendet.
 
 | Subcommand | Positionsargumente | Optionen | Zweck | Benachrichtigungs-Event(s) |
 |---|---|---|---|---|
@@ -687,7 +749,7 @@ Jeder Subcommand außer `init` akzeptiert `--config PATH` (Standard: `/etc/sslcr
 | `rekey` | - | `--key-name NAME` \| `--all`, `--key-type TYP`, `--key-lifetime MONATE`, `--at-renewal`, `--config` | CSR-Modus: erzeugt einen neuen Schlüssel für `NAME` (Standard `default`) oder für jeden lokalen Schlüssel, startet dessen Laufzeit neu und sendet für jedes Zertifikat, das ihn verwendet, einen neuen CSR. Der Server stellt sofort neu aus; mit `--at-renewal` bei der nächsten planmäßigen Erneuerung des jeweiligen Zertifikats (Abschnitt 9.15). | `client_key_rotated` bei Erfolg |
 | `listcerts` | - | `--config` | Listet jedes FQDNs-Set auf, für das dieser Client aktuell autorisiert ist (`status=1`). | *(nur lesend - nur `error`)* |
 | `info` | `fqdns` (eines oder mehrere) | `--config` | Ruft (nur lesend) Metadaten zu einem bereits autorisierten, bereits ausgestellten Zertifikat ab. | *(nur lesend - nur `error`)* |
-| `retrieve` | `fqdns` (eines oder mehrere) | `--key`, `--cert`, `--intermediate`, `--combined`, `--all`, `--exec`, `--service-check HOST:PORT[/PROTO]`, `--service-timeout SEKUNDEN`, `--service-sni NAME`, `--config` | Ruft Zertifikatsdaten ab und speichert sie (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.4.4). Beendet sich speziell mit `10`, wenn eine vorhandene, noch gültige Datei unverändert gelassen statt überschrieben wurde - dies gilt nicht als Fehler und löst auch keine Erfolgs-Benachrichtigung aus (Abschnitt 10.3.1). Im CSR-Modus ersetzt er zuvor clientseitige Schlüssel, deren Laufzeit abgelaufen ist (Abschnitt 9.15). Mit `--service-check` wird das neue Zertifikat am laufenden Dienst geprüft und zurückgenommen, wenn er es nicht ausliefert - Exit `11`/`12` (Abschnitt 9.16). | `client_certificate_retrieved` nur, wenn tatsächlich eine Datei geschrieben/ersetzt wurde |
+| `retrieve` | `fqdns` (eines oder mehrere) | `--key`, `--cert`, `--intermediate`, `--combined`, `--all`, `--pfx PATH`, `--pfx-password-file FILE`, `--exec`, `--service-check HOST:PORT[/PROTO]`, `--service-timeout SEKUNDEN`, `--service-sni NAME`, `--config` | Ruft Zertifikatsdaten ab und speichert sie (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.4.4). Beendet sich speziell mit `10`, wenn eine vorhandene, noch gültige Datei unverändert gelassen statt überschrieben wurde - dies gilt nicht als Fehler und löst auch keine Erfolgs-Benachrichtigung aus (Abschnitt 10.3.1). Im CSR-Modus ersetzt er zuvor clientseitige Schlüssel, deren Laufzeit abgelaufen ist (Abschnitt 9.15). Mit `--service-check` wird das neue Zertifikat am laufenden Dienst geprüft und zurückgenommen, wenn er es nicht ausliefert - Exit `11`/`12` (Abschnitt 9.16). `--pfx` schreibt Schlüssel, Zertifikat und Intermediate als PKCS#12; `--exec` erhält den Fingerabdruck des Zertifikats in `$SSLCRTSRV_CERT_THUMBPRINT` (Abschnitt 4.8). | `client_certificate_retrieved` nur, wenn tatsächlich eine Datei geschrieben/ersetzt wurde |
 | `checkversion` | - | `--config` | Vergleicht die Version dieses Clients mit der des Servers (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.2.3). Exit-Code `0`, wenn sie übereinstimmen oder dieser Client neuer ist, `1`, wenn der Server neuer ist. | *(nur lesend - nur `error`, einschließlich des Falls „server is newer“)* |
 | `listpackages` | - | `--config` | Ruft den `/client-packages`-Katalog des Servers ab und gibt ihn aus (Name/Version/Beschreibung) - kein Download, nur eine Übersicht (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.2.2 / Abschnitt 9.9). | *(nur lesend - nur `error`)* |
 | `update` | - | `--update-package NAME`, `--update-command CMD`, `--config` | Selbst-Update (`TECHNICAL_REFERENCE.de.md`, Abschnitt 2.2.2 / Abschnitt 9.9). Keines der beiden Flags ist mehr erforderlich - siehe die Auflösungsreihenfolge in `TECHNICAL_REFERENCE.de.md`, Abschnitt 2.2.2. | `client_update_downloaded` (heruntergeladen, nicht installiert) oder `client_update_installed` (heruntergeladen und installiert); keines, wenn bereits aktuell |
@@ -1072,7 +1134,7 @@ Die FQDNs werden aus dem Zertifikat selbst ausgelesen - Sie müssen sie nicht ei
 ### 9.9. Client-Paket verteilen und aktualisieren
 
 1. Bauen Sie das Client-Paket (Abschnitt 4.1.2/4.2) für die Zielformate, die die Client-Hosts benötigen - `.deb`, generischer Tarball usw.
-2. Veröffentlichen Sie es unter dem Namen `<base>-<type>` (`deb`/`tarball`), um die automatische Erkennung zu ermöglichen (Abschnitt 2.2.2 in `TECHNICAL_REFERENCE.de.md`) - `sudo scs-server init --client-package sslcrtsrv-client-deb:<path-on-server>:<version>[:<description>]` (wiederholbar, einmal pro Format).
+2. Veröffentlichen Sie es unter dem Namen `<base>-<type>` (`deb`/`rpm`/`tarball`/`windows`), um die automatische Erkennung zu ermöglichen (Abschnitt 2.2.2 in `TECHNICAL_REFERENCE.de.md`) - `sudo scs-server init --client-package sslcrtsrv-client-deb:<path-on-server>:<version>[:<description>]` (wiederholbar, einmal pro Format).
 3. Auf jedem Client-Host entweder:
    - Einmalige Einrichtung, danach dauerhaft ein kurzer Befehl: Fügen Sie `"update_package_base": "sslcrtsrv-client"` (und optional `"update_command": "<install command>"`) zu `client_config.json` hinzu (Abschnitt 5.2), danach genügt `scs-client update` - der erkannte Pakettyp der Installation (Abschnitt 2.2.2 in `TECHNICAL_REFERENCE.de.md`) wird automatisch mit der Basis kombiniert; oder
    - Ohne Konfigurationsänderungen: jedes Mal `scs-client update --update-package sslcrtsrv-client-deb --update-command "<install command>"`.

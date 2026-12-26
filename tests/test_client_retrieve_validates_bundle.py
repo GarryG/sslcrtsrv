@@ -17,6 +17,8 @@ from unittest import mock
 
 from sslcrtsrv.common import client_utils
 
+from platform_test_helpers import IS_WINDOWS, assert_owner_only
+
 
 class _RetrieveTestBase(unittest.TestCase):
     def setUp(self):
@@ -97,15 +99,16 @@ class TestRetrievedKeyFilePermissions(_RetrieveTestBase):
 
     def test_new_key_file_is_owner_only(self):
         self.assertIsNotNone(self._retrieve())
-        self.assertEqual(self._mode(self.key_path), 0o600)
-        self.assertEqual(self._mode(self.cert_path), 0o644)
+        assert_owner_only(self, self.key_path)
+        if not IS_WINDOWS:
+            self.assertEqual(self._mode(self.cert_path), 0o644)
 
     def test_existing_world_readable_key_file_is_tightened(self):
         with open(self.key_path, "w") as f:
             f.write("old key")
         os.chmod(self.key_path, 0o644)
         self.assertIsNotNone(self._retrieve())
-        self.assertEqual(self._mode(self.key_path), 0o600)
+        assert_owner_only(self, self.key_path)
         with open(self.key_path) as f:
             self.assertEqual(f.read(), "fake-key-pem")
 

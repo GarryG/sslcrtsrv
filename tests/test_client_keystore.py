@@ -10,7 +10,6 @@ from the repository root (with the project installed, or PYTHONPATH=src set).
 import json
 import os
 import shutil
-import stat
 import tempfile
 import types
 import unittest
@@ -24,6 +23,7 @@ from sslcrtsrv import client as client_cli
 from sslcrtsrv.common.client_keystore import ClientKeyStore, KeyStoreError, DEFAULT_KEY_NAME, add_months
 
 from csr_test_helpers import make_cert_for_key
+from platform_test_helpers import assert_owner_only
 
 FQDNS = "host.example.com"
 
@@ -56,8 +56,8 @@ class TestKeyStore(KeyStoreTestCase):
         self.assertEqual(fp1, fp2, "the shared key is reused, not regenerated")
         self.assertEqual(self.store.key_info(DEFAULT_KEY_NAME)["key_type"], "ec-256")
         path = os.path.join(self.store.key_dir, DEFAULT_KEY_NAME, f"{fp1}.key")
-        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode), 0o700)
+        assert_owner_only(self, path)
+        assert_owner_only(self, os.path.dirname(path), 0o700)
         self.assertEqual(self._saved_config()["csr_keys"][DEFAULT_KEY_NAME]["current"], fp1)
 
     def test_key_dir_defaults_next_to_the_config(self):
@@ -141,7 +141,7 @@ class TestRetrieveInCsrMode(KeyStoreTestCase):
         self.assertNotIn("key", result["data"], "the local key must not be handed back in the reply")
         with open(self.key_path) as f:
             self.assertEqual(f.read(), self.local_key_pem)
-        self.assertEqual(stat.S_IMODE(os.stat(self.key_path).st_mode), 0o600)
+        assert_owner_only(self, self.key_path)
         with open(self.cert_path) as f:
             self.assertEqual(f.read(), cert_pem)
         self.assertEqual(self._saved_config()["csr_certificates"][FQDNS]["active_fp"], self.fp)

@@ -2,6 +2,17 @@
 
 Generated from `debian/changelog` - see that file for Debian packaging detail omitted here.
 
+## 1.0.3 - 2026-12-26
+
+- Windows client: self-contained scs-client.exe (PyInstaller) as a zip with install, Task Scheduler and uninstall scripts; built by the release workflow
+- client paths default to %ProgramData%\sslcrtsrv on Windows
+- client keys and config protected by ACLs (icacls) on Windows
+- scs-client retrieve: new --pfx and --pfx-password-file (PKCS#12 output)
+- scs-client retrieve: --exec gets $SSLCRTSRV_CERT_THUMBPRINT
+- new client package type "windows" for scs-client update
+- config watcher no longer fails to import on systems without inotify
+- fixed: scs-client tables crashed with UnicodeEncodeError when output was redirected on Windows (cp1252)
+
 ## 1.0.2 - 2026-12-26
 
 - new CSR mode: clients keep their private keys (scs-client request --csr, --key-name, --key-type); the server stores CSR and certificate per client

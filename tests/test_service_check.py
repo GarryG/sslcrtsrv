@@ -10,7 +10,6 @@ import io
 import os
 import shutil
 import socket
-import stat
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -19,6 +18,7 @@ from unittest import mock
 from sslcrtsrv.common import service_check as sc
 
 from service_check_helpers import FakeService, make_key_and_cert
+from platform_test_helpers import assert_owner_only
 
 
 class TestParseTarget(unittest.TestCase):
@@ -124,7 +124,7 @@ class TestInstall(ServiceTestCase):
         self.assertEqual(self._install(service), sc.INSTALLED)
         self.assertEqual(self._read(self.cert_path), self.new[1])
         self.assertEqual(self._backups(), [])
-        self.assertEqual(stat.S_IMODE(os.stat(self.key_path).st_mode), 0o600)
+        assert_owner_only(self, self.key_path)
 
     def test_service_keeps_old_certificate_rolls_back(self):
         self._install_old()

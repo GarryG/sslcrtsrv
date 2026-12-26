@@ -12,8 +12,8 @@ from typing import Dict, Any, Optional
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from .constants import (
-    DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT, REGISTRATION_NONCE_BYTES,
-    CLIENT_PACKAGE_DOWNLOAD_PATH_PREFIX, CLIENT_PACKAGES_CATALOG_PATH
+    BASE_CONFIG_DIR, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT, REGISTRATION_NONCE_BYTES,
+    CLIENT_PACKAGE_DOWNLOAD_PATH_PREFIX, CLIENT_PACKAGES_CATALOG_PATH, PFX_PASSWORD_ENV
 )
 from .crypto_utils import (
     generate_key_pair, save_keys, load_private_key, load_public_key,
@@ -30,24 +30,24 @@ from .system_utils import write_secure_json
 from .fqdns_utils import normalize_fqdns
 
 
-def _existing_certificate_is_current(cert_path: str, new_cert_pem: str) -> bool:
+def _existing_certificate_is_current(cert_path: str, new_cert_pem: str, pfx_password: str = None) -> bool:
     """True if `cert_path` already holds a valid certificate whose validity
     end date is the same as, or later than, the certificate in
     `new_cert_pem` - i.e. writing the newly retrieved certificate would not
     actually be an improvement, so retrieve_certificate() should leave the
     existing key/cert/intermediate files untouched.
 
+    `cert_path` may be a PEM file or a PFX (opened with `pfx_password`).
+
     False (go ahead and write the new files) if `cert_path` doesn't exist,
     doesn't contain a valid certificate, or is genuinely older than the new
     one - an unreadable/corrupt existing file is always replaced rather than
     left in place, since there's nothing meaningful to preserve there.
     """
-    if not cert_path or not os.path.exists(cert_path):
+    existing_cert = _load_existing_certificate(cert_path, pfx_password)
+    if existing_cert is None:
         return False
     try:
-        with open(cert_path, 'rb') as f:
-            existing_pem = f.read()
-        existing_cert = x509.load_pem_x509_certificate(existing_pem, default_backend())
         new_cert = x509.load_pem_x509_certificate(new_cert_pem.encode('utf-8'), default_backend())
     except Exception:
         return False
@@ -60,12 +60,66 @@ def _existing_certificate_is_current(cert_path: str, new_cert_pem: str) -> bool:
     return existing_end >= new_end
 
 
+def build_pfx(key_pem: str, cert_pem: str, intermediate_pem: str = None, password: str = None) -> bytes:
+    """PKCS#12 (PFX) with key, certificate and intermediate chain. With a
+    password: AES-256/PBKDF2 (BestAvailableEncryption); without: unencrypted
+    (the file is protected by its owner-only permissions/ACL, like the PEM key)."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.serialization import pkcs12
+    key = serialization.load_pem_private_key(key_pem.encode("utf-8"), password=None)
+    cert = x509.load_pem_x509_certificate(cert_pem.encode("utf-8"))
+    chain = x509.load_pem_x509_certificates(intermediate_pem.encode("utf-8")) if intermediate_pem else None
+    try:
+        name = cert.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)[0].value.encode("utf-8")
+    except (IndexError, ValueError):
+        name = None
+    encryption = serialization.BestAvailableEncryption(password.encode("utf-8")) if password \
+        else serialization.NoEncryption()
+    return pkcs12.serialize_key_and_certificates(name, key, cert, chain, encryption)
+
+
+def read_pfx_password(password_file: str = None) -> Optional[str]:
+    """--pfx-password-file (first line), else $SSLCRTSRV_PFX_PASSWORD, else None."""
+    if password_file:
+        with open(password_file, encoding="utf-8") as f:
+            return f.readline().rstrip("\r\n") or None
+    return os.environ.get(PFX_PASSWORD_ENV) or None
+
+
+def _load_existing_certificate(path: str, pfx_password: str = None):
+    """The (first) certificate in an existing PEM or PFX file, or None."""
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        with open(path, 'rb') as f:
+            data = f.read()
+        if b"-----BEGIN" in data:
+            return x509.load_pem_x509_certificate(data, default_backend())
+        from cryptography.hazmat.primitives.serialization import pkcs12
+        bundle = pkcs12.load_pkcs12(data, pfx_password.encode("utf-8") if pfx_password else None)
+        return bundle.cert.certificate if bundle.cert else None
+    except Exception:
+        return None
+
+
+def certificate_thumbprint_of_file(path: str, pfx_password: str = None) -> Optional[str]:
+    """Windows-style thumbprint (SHA-1, upper-case hex) of the certificate
+    in an existing PEM/PFX file, or None."""
+    cert = _load_existing_certificate(path, pfx_password)
+    if cert is None:
+        return None
+    import hashlib
+    from cryptography.hazmat.primitives import serialization
+    return hashlib.sha1(cert.public_bytes(serialization.Encoding.DER)).hexdigest().upper()
+
+
 def _destination_files(cert_data: dict, key_path=None, cert_path=None, intermediate_path=None,
-                       combined_path=None) -> list:
+                       combined_path=None, pfx_path=None, pfx_password=None) -> list:
     """[(path, content, is_key)] for every requested destination whose data
     the server sent. The combined file is the certificate followed by the
     intermediate (still written without an intermediate) - the "fullchain"
-    order most servers/tools expect."""
+    order most servers/tools expect. The PFX (bytes) holds key, certificate
+    and intermediate and is handled like a key file."""
     files = []
     if key_path and cert_data.get("key"):
         files.append((key_path, cert_data["key"], True))
@@ -80,6 +134,9 @@ def _destination_files(cert_data: dict, key_path=None, cert_path=None, intermedi
                 combined += "\n"
             combined += cert_data["intermediate"]
         files.append((combined_path, combined, False))
+    if pfx_path and cert_data.get("key") and cert_data.get("cert"):
+        files.append((pfx_path, build_pfx(cert_data["key"], cert_data["cert"],
+                                          cert_data.get("intermediate"), pfx_password), True))
     return files
 
 
@@ -211,8 +268,8 @@ class Client:
                  public_key_path: str = None, server_public_key_str: str = None,
                  registration_secret: str = None):
         self.client_id = client_id
-        self.private_key_path = private_key_path or f"/etc/sslcrtsrv/client_{client_id}_private.pem"
-        self.public_key_path = public_key_path or f"/etc/sslcrtsrv/client_{client_id}_public.pem"
+        self.private_key_path = private_key_path or os.path.join(BASE_CONFIG_DIR, f"client_{client_id}_private.pem")
+        self.public_key_path = public_key_path or os.path.join(BASE_CONFIG_DIR, f"client_{client_id}_public.pem")
         self.private_key = None
         self.public_key = None
         self.public_key_fingerprint = None
@@ -615,7 +672,8 @@ class Client:
                            cert_path: str = None, intermediate_path: str = None,
                            combined_path: str = None, exec: str = None,
                            keystore=None, service_checks=None, service_sni: str = None,
-                           service_timeout: float = 60) -> Optional[Dict[str, Any]]:
+                           service_timeout: float = 60, pfx_path: str = None,
+                           pfx_password: str = None) -> Optional[Dict[str, Any]]:
         """Retrieve certificate from the server.
 
         For a certificate in client-held-key (CSR) mode the server sends no
@@ -627,7 +685,11 @@ class Client:
         the files are installed through install_with_service_check(): the
         reply's data then carries "service_check" (installed,
         precheck_failed, rolled_back or service_failed), and
-        certificate_replaced is True only for installed."""
+        certificate_replaced is True only for installed.
+
+        pfx_path writes a PKCS#12 file (key, certificate, intermediate),
+        encrypted with pfx_password if given. --exec gets the certificate's
+        SHA-1 thumbprint in $SSLCRTSRV_CERT_THUMBPRINT."""
         if not self.socket:
             return None
         if not self._require_secure_channel():
@@ -711,9 +773,9 @@ class Client:
                         # this fallback, --combined used on its own (without
                         # --cert/--all) bypassed this check entirely and
                         # always overwrote unconditionally (see fixed-issues.md).
-                        comparison_path = cert_path or combined_path
+                        comparison_path = cert_path or combined_path or pfx_path
                         if comparison_path and cert_data.get("cert") and \
-                                _existing_certificate_is_current(comparison_path, cert_data["cert"]):
+                                _existing_certificate_is_current(comparison_path, cert_data["cert"], pfx_password):
                             print(f"Existing certificate at {comparison_path} is already valid and "
                                   f"not older than the retrieved one - not overwriting.")
                             cert_data['certificate_replaced'] = False
@@ -732,12 +794,19 @@ class Client:
                             print(f"Refusing to write retrieved certificate files: {bundle_error}")
                             return None
 
-                        from .service_check import install_with_service_check, run_exec, write_files, INSTALLED
-                        files = _destination_files(cert_data, key_path, cert_path, intermediate_path, combined_path)
+                        from .service_check import (install_with_service_check, run_exec, write_files,
+                                                    pem_certificate_thumbprint, INSTALLED)
+                        files = _destination_files(cert_data, key_path, cert_path, intermediate_path, combined_path,
+                                                   pfx_path, pfx_password)
+                        try:
+                            new_thumbprint = pem_certificate_thumbprint(cert_data["cert"])
+                        except Exception:
+                            new_thumbprint = None  # no/unparsable cert: $SSLCRTSRV_CERT_THUMBPRINT stays unset
 
                         if service_checks:
                             status = install_with_service_check(
-                                files, exec, service_checks, service_sni, cert_data["cert"], service_timeout)
+                                files, exec, service_checks, service_sni, cert_data["cert"], service_timeout,
+                                previous_thumbprint=certificate_thumbprint_of_file(comparison_path, pfx_password))
                             if csr_mode_fingerprint is not None:
                                 cert_data.pop("key", None)  # the local key - not part of the reply
                                 if status == INSTALLED:
@@ -753,7 +822,7 @@ class Client:
 
                         # Execute command if provided
                         if exec:
-                            exec_ok, output = run_exec(exec)
+                            exec_ok, output = run_exec(exec, new_thumbprint)
                             if not exec_ok:
                                 print(f"Command failed with error: {output}")
                                 return None

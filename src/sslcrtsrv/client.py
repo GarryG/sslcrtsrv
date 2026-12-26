@@ -13,11 +13,11 @@ from pathlib import Path
 from .common import create_client, connect_client, register_client
 from .common.client_utils import (
     Client, check_for_client_package_update, download_client_package,
-    list_available_packages, detect_package_type
+    list_available_packages, detect_package_type, read_pfx_password
 )
 from .common.crypto_utils import generate_key_pair, save_keys, load_private_key, load_public_key
 from .common.constants import (
-    DATA_DIR, BASE_CONFIG_DIR, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT,
+    DATA_DIR, BASE_CONFIG_DIR, DEFAULT_CLIENT_CONFIG_FILE, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT,
     CSR_REISSUE_NOW, CSR_REISSUE_AT_RENEWAL,
 )
 from .common.system_utils import get_fqdn, ensure_secure_dir, write_secure_json
@@ -340,8 +340,8 @@ def main():
     init_parser.add_argument('--client-id', help='Client ID to use. If not provided, system FQDN will be used as default.')
     init_parser.add_argument('--server-host', default="localhost", help='Server host address (default: localhost)')
     init_parser.add_argument('--server-port', type=int, default=5514, help='Server port (default: 5514)')
-    init_parser.add_argument('--config', default='/etc/sslcrtsrv/client_config.json', help='Configuration file path (default: /etc/sslcrtsrv/client_config.json)')
-    init_parser.add_argument('--datadir', default='/opt/sslcrtsrv', help='Data directory path, default: /opt/sslcrtsrv')
+    init_parser.add_argument('--config', default=DEFAULT_CLIENT_CONFIG_FILE, help=f'Configuration file path (default: {DEFAULT_CLIENT_CONFIG_FILE})')
+    init_parser.add_argument('--datadir', default=DATA_DIR, help=f'Data directory path, default: {DATA_DIR}')
     init_parser.add_argument('--registration-secret', default=None,
                               help='Registration secret provided by the server administrator. '
                                    'If omitted, you will be prompted (recommended, avoids shell history exposure).')
@@ -358,7 +358,7 @@ def main():
 
     # Register command
     register_parser = subparsers.add_parser('register', help='Register client with server')
-    register_parser.add_argument('--config', default='/etc/sslcrtsrv/client_config.json', help='Configuration file path (default: /etc/sslcrtsrv/client_config.json)')
+    register_parser.add_argument('--config', default=DEFAULT_CLIENT_CONFIG_FILE, help=f'Configuration file path (default: {DEFAULT_CLIENT_CONFIG_FILE})')
 
     # Request command
     request_parser = subparsers.add_parser('request', help='Request certificates from server')
@@ -377,16 +377,16 @@ def main():
                                      f'{MAX_KEY_LIFETIME_MONTHS}; default: csr_defaults.key_lifetime_months in '
                                      f'client_config.json, else {DEFAULT_KEY_LIFETIME_MONTHS}). After it, the '
                                      f'client replaces the key at the next renewal')
-    request_parser.add_argument('--config', default='/etc/sslcrtsrv/client_config.json', help='Configuration file path (default: /etc/sslcrtsrv/client_config.json)')
+    request_parser.add_argument('--config', default=DEFAULT_CLIENT_CONFIG_FILE, help=f'Configuration file path (default: {DEFAULT_CLIENT_CONFIG_FILE})')
 
     # List certificates command
     listcerts_parser = subparsers.add_parser('listcerts', help='List certificates available on the server')
-    listcerts_parser.add_argument('--config', default='/etc/sslcrtsrv/client_config.json', help='Configuration file path (default: /etc/sslcrtsrv/client_config.json)')
+    listcerts_parser.add_argument('--config', default=DEFAULT_CLIENT_CONFIG_FILE, help=f'Configuration file path (default: {DEFAULT_CLIENT_CONFIG_FILE})')
 
     # Info command
     info_parser = subparsers.add_parser('info', help='Get certificate information from server')
     info_parser.add_argument('fqdns', nargs='+', help='One or more FQDNs to get certificate information for')
-    info_parser.add_argument('--config', default='/etc/sslcrtsrv/client_config.json', help='Configuration file path (default: /etc/sslcrtsrv/client_config.json)')
+    info_parser.add_argument('--config', default=DEFAULT_CLIENT_CONFIG_FILE, help=f'Configuration file path (default: {DEFAULT_CLIENT_CONFIG_FILE})')
 
     # Retrieve command
     retrieve_parser = subparsers.add_parser('retrieve', help='Retrieve certificate from server')
@@ -396,7 +396,13 @@ def main():
     retrieve_parser.add_argument('--cert', nargs='?', const='', help='File path to save the certificate')
     retrieve_parser.add_argument('--intermediate', nargs='?', const='', help='File path to save the intermediate certificate')
     retrieve_parser.add_argument('--combined', nargs='?', const='', help='File path to save the certificate followed by the intermediate certificate in one file')
-    retrieve_parser.add_argument('--exec', nargs='?', const='', help='Command to execute after retrieving certificates')
+    retrieve_parser.add_argument('--pfx', default=None, metavar='PATH',
+                                 help='File path to save key, certificate and intermediate as PKCS#12 (PFX)')
+    retrieve_parser.add_argument('--pfx-password-file', default=None, metavar='FILE',
+                                 help='Encrypt the PFX with the password in FILE (first line); default: '
+                                      '$SSLCRTSRV_PFX_PASSWORD, else unencrypted')
+    retrieve_parser.add_argument('--exec', nargs='?', const='', help='Command to execute after retrieving certificates '
+                                 '(gets the certificate\'s SHA-1 thumbprint in $SSLCRTSRV_CERT_THUMBPRINT)')
     retrieve_parser.add_argument('--service-check', action='append', default=None, metavar='HOST:PORT[/PROTO]',
                                  help='After --exec, check that the service at HOST:PORT serves the new '
                                       'certificate; restore the previous files if not. PROTO is smtp, imap, pop3 '
@@ -407,7 +413,7 @@ def main():
     retrieve_parser.add_argument('--service-sni', default=None, metavar='NAME',
                                  help='Server name sent for the service check (default: the first '
                                       'non-wildcard name of the certificate)')
-    retrieve_parser.add_argument('--config', default='/etc/sslcrtsrv/client_config.json', help='Configuration file path (default: /etc/sslcrtsrv/client_config.json)')
+    retrieve_parser.add_argument('--config', default=DEFAULT_CLIENT_CONFIG_FILE, help=f'Configuration file path (default: {DEFAULT_CLIENT_CONFIG_FILE})')
 
     # Check version command
     rekey_parser = subparsers.add_parser(
@@ -423,17 +429,17 @@ def main():
     rekey_parser.add_argument('--at-renewal', action='store_true',
                               help='Use the new key from the next scheduled renewal on instead of '
                                    'having the server reissue right away')
-    rekey_parser.add_argument('--config', default='/etc/sslcrtsrv/client_config.json', help='Configuration file path (default: /etc/sslcrtsrv/client_config.json)')
+    rekey_parser.add_argument('--config', default=DEFAULT_CLIENT_CONFIG_FILE, help=f'Configuration file path (default: {DEFAULT_CLIENT_CONFIG_FILE})')
 
     checkversion_parser = subparsers.add_parser(
         'checkversion',
         help="Compare this client's version against the server's, exiting 1 if the server is newer")
-    checkversion_parser.add_argument('--config', default='/etc/sslcrtsrv/client_config.json', help='Configuration file path (default: /etc/sslcrtsrv/client_config.json)')
+    checkversion_parser.add_argument('--config', default=DEFAULT_CLIENT_CONFIG_FILE, help=f'Configuration file path (default: {DEFAULT_CLIENT_CONFIG_FILE})')
 
     # List packages command
     listpackages_parser = subparsers.add_parser(
         'listpackages', help="List every client package available on the server's catalog")
-    listpackages_parser.add_argument('--config', default='/etc/sslcrtsrv/client_config.json', help='Configuration file path (default: /etc/sslcrtsrv/client_config.json)')
+    listpackages_parser.add_argument('--config', default=DEFAULT_CLIENT_CONFIG_FILE, help=f'Configuration file path (default: {DEFAULT_CLIENT_CONFIG_FILE})')
 
     # Update command
     update_parser = subparsers.add_parser('update', help='Check the server for a newer client package and install it')
@@ -453,7 +459,7 @@ def main():
                                      'Only run if a newer version was actually downloaded - never run '
                                      'just because --update-package was given. Falls back to '
                                      'client_config.json\'s "update_command" key if omitted.')
-    update_parser.add_argument('--config', default='/etc/sslcrtsrv/client_config.json', help='Configuration file path (default: /etc/sslcrtsrv/client_config.json)')
+    update_parser.add_argument('--config', default=DEFAULT_CLIENT_CONFIG_FILE, help=f'Configuration file path (default: {DEFAULT_CLIENT_CONFIG_FILE})')
 
     # For other commands, we don't add server arguments - they just use config
     args = parser.parse_args()
@@ -474,6 +480,43 @@ class _Outcome:
     def __init__(self):
         self.event = None
         self.subject = None  # specific subject for a failure notification
+
+
+class _Tee(io.TextIOBase):
+    """stdout replacement that also records the output for notifications.
+    Passes on the real stream's encoding and isatty(), so rich picks
+    characters the stream can take (e.g. ASCII table lines for cp1252 on a
+    Windows pipe), and replaces whatever the stream still can't encode
+    instead of failing the command."""
+
+    def __init__(self, real, buf):
+        self._real = real
+        self._buf = buf
+
+    @property
+    def encoding(self):
+        return getattr(self._real, "encoding", None) or "utf-8"
+
+    @property
+    def errors(self):
+        return getattr(self._real, "errors", None)
+
+    def isatty(self):
+        try:
+            return self._real.isatty()
+        except (AttributeError, ValueError):
+            return False
+
+    def write(self, s):
+        try:
+            self._real.write(s)
+        except UnicodeEncodeError:
+            self._real.write(s.encode(self.encoding, "replace").decode(self.encoding))
+        self._buf.write(s)
+        return len(s)
+
+    def flush(self):
+        self._real.flush()
 
 
 def _run_dispatch_and_notify(args, parser):
@@ -500,19 +543,6 @@ def _run_dispatch_and_notify(args, parser):
     interactive setup step, never run unattended, so there's nothing there
     worth notifying about.
     """
-    class _Tee(io.TextIOBase):
-        def __init__(self, real, buf):
-            self._real = real
-            self._buf = buf
-
-        def write(self, s):
-            self._real.write(s)
-            self._buf.write(s)
-            return len(s)
-
-        def flush(self):
-            self._real.flush()
-
     buf = io.StringIO()
     exit_code = 0
     outcome = _Outcome()
@@ -984,14 +1014,21 @@ def _dispatch(args, parser, outcome):
                 intermediate_path = args.intermediate
             if args.combined:
                 combined_path = args.combined
+            pfx_path = args.pfx or None
+            pfx_password = None
+            if pfx_path or args.pfx_password_file:
+                try:
+                    pfx_password = read_pfx_password(args.pfx_password_file)
+                except OSError as e:
+                    parser.error(f"cannot read --pfx-password-file: {e}")
 
             service_checks = None
             service_sni = args.service_sni
             if args.service_check:
                 if not command_to_execute:
                     parser.error("--service-check needs --exec to restart the service")
-                if not (key_path or cert_path or intermediate_path or combined_path):
-                    parser.error("--service-check needs a destination file (--cert, --combined, --all or --key)")
+                if not (key_path or cert_path or intermediate_path or combined_path or pfx_path):
+                    parser.error("--service-check needs a destination file (--cert, --combined, --all, --key or --pfx)")
                 if args.service_timeout <= 0:
                     parser.error("--service-timeout must be positive")
                 try:
@@ -1017,6 +1054,8 @@ def _dispatch(args, parser, outcome):
                 service_checks=service_checks,
                 service_sni=service_sni,
                 service_timeout=args.service_timeout,
+                pfx_path=pfx_path,
+                pfx_password=pfx_password,
             )
 
             success = False

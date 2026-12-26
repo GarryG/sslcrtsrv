@@ -28,11 +28,15 @@ from typing import Dict, List, Optional, Tuple
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 
+from .platform_paths import IS_WINDOWS
+from .system_utils import restrict_windows_acl
+
 STARTTLS_PROTOCOLS = ("smtp", "imap", "pop3", "ftp")
 CONNECT_TIMEOUT = 10.0
 POLL_INTERVAL = 2.0
 PRECHECK_ATTEMPTS = 3
 BACKUP_SUFFIX = ".sslcrtsrv-bak"
+THUMBPRINT_ENV = "SSLCRTSRV_CERT_THUMBPRINT"
 
 # install_with_service_check() results
 INSTALLED = "installed"
@@ -101,6 +105,13 @@ def pem_certificate_fingerprint(cert_pem: str) -> str:
     """Fingerprint of the first certificate in cert_pem."""
     cert = x509.load_pem_x509_certificate(cert_pem.encode("utf-8"))
     return certificate_fingerprint(cert.public_bytes(serialization.Encoding.DER))
+
+
+def pem_certificate_thumbprint(cert_pem: str) -> str:
+    """Windows-style thumbprint (SHA-1, upper-case hex) of the first
+    certificate in cert_pem."""
+    cert = x509.load_pem_x509_certificate(cert_pem.encode("utf-8"))
+    return hashlib.sha1(cert.public_bytes(serialization.Encoding.DER)).hexdigest().upper()
 
 
 # --- fetching the served certificate -----------------------------------------
@@ -242,8 +253,8 @@ def precheck(targets: List[Target], sni: Optional[str], timeout: float,
 # --- files and exec ------------------------------------------------------------
 
 def write_files(files) -> Optional[str]:
-    """Write [(path, content, is_key)]; keys owner-only. Returns an error
-    message or None."""
+    """Write [(path, content, is_key)]; keys owner-only (content may be
+    bytes, e.g. a PFX). Returns an error message or None."""
     from .system_utils import write_secure_text
     for path, content, is_key in files:
         try:
@@ -257,9 +268,20 @@ def write_files(files) -> Optional[str]:
     return None
 
 
-def run_exec(command: str) -> Tuple[bool, str]:
+def exec_environment(thumbprint: Optional[str]) -> Optional[Dict[str, str]]:
+    """Environment for --exec: SSLCRTSRV_CERT_THUMBPRINT is the installed
+    certificate's SHA-1 (upper-case hex, as Windows tools expect it)."""
+    if not thumbprint:
+        return None
+    env = dict(os.environ)
+    env[THUMBPRINT_ENV] = thumbprint
+    return env
+
+
+def run_exec(command: str, thumbprint: Optional[str] = None) -> Tuple[bool, str]:
     try:
-        result = subprocess.run(command, shell=True, check=True, capture_output=True, text=True)
+        result = subprocess.run(command, shell=True, check=True, capture_output=True, text=True,
+                                env=exec_environment(thumbprint))
         return True, result.stdout
     except subprocess.CalledProcessError as e:
         return False, (e.stderr or e.stdout or f"exit code {e.returncode}").strip()
@@ -274,12 +296,16 @@ def _report(title: str, status: Dict[Target, str]) -> None:
 
 
 def install_with_service_check(files, exec_command: str, targets: List[Target], sni: Optional[str],
-                               new_cert_pem: str, timeout: float) -> str:
+                               new_cert_pem: str, timeout: float,
+                               previous_thumbprint: Optional[str] = None) -> str:
     """See the module docstring. `files` is [(path, content, is_key)].
-    Returns INSTALLED, PRECHECK_FAILED, ROLLED_BACK or SERVICE_FAILED."""
+    `previous_thumbprint` (the certificate in place before, if known) is
+    handed to --exec after a rollback. Returns INSTALLED, PRECHECK_FAILED,
+    ROLLED_BACK or SERVICE_FAILED."""
     paths = [path for path, _, _ in files]
     existing = [path for path in paths if os.path.exists(path)]
     new_fp = pem_certificate_fingerprint(new_cert_pem)
+    new_thumbprint = pem_certificate_thumbprint(new_cert_pem)
 
     previous = {}
     if existing:
@@ -294,10 +320,13 @@ def install_with_service_check(files, exec_command: str, targets: List[Target], 
         print("No previous certificate files - skipping the service check before installing.")
 
     backups = {}
+    key_paths = {path for path, _, is_key in files if is_key}
     for path in existing:
         backup = path + BACKUP_SUFFIX
         try:
-            shutil.copy2(path, backup)
+            shutil.copy2(path, backup)  # keeps the mode on POSIX
+            if path in key_paths and IS_WINDOWS:
+                restrict_windows_acl(backup, is_dir=False)  # copies don't keep the ACL
         except OSError as e:
             for done in backups.values():
                 _remove(done)
@@ -310,7 +339,7 @@ def install_with_service_check(files, exec_command: str, targets: List[Target], 
         print(error)
         ok = False
     else:
-        exec_ok, output = run_exec(exec_command)
+        exec_ok, output = run_exec(exec_command, new_thumbprint)
         if exec_ok:
             print(f"Command executed successfully: {output}")
             ok, status = wait_for_certificate(targets, sni, {t: new_fp for t in targets}, timeout)
@@ -334,7 +363,7 @@ def install_with_service_check(files, exec_command: str, targets: List[Target], 
                 print(f"Cannot restore {path} from {backups[path]}: {e}")
         else:
             _remove(path)
-    exec_ok, output = run_exec(exec_command)
+    exec_ok, output = run_exec(exec_command, previous_thumbprint)
     if not exec_ok:
         print(f"Command failed with error after restoring: {output}")
     if not previous:

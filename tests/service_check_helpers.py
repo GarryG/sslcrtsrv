@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from csr_test_helpers import make_cert_for_key
+from platform_test_helpers import touch_command
 
 
 def make_key_and_cert(fqdns="svc.example.com", days=90):
@@ -49,7 +50,7 @@ class FakeService:
         self.thread.start()
 
     def restart_command(self):
-        return f"touch '{self.marker}'"
+        return touch_command(self.marker)
 
     def _load(self, key_pem, cert_pem):
         key_file = os.path.join(self._tmp, "k.pem")
